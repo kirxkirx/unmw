@@ -1961,7 +1961,9 @@ def rebuild_central_index(uploads_dir, entries, vast_dir,
         else:
             pending.append(entry)
     if activated:
-        parts.append('<div class="table-wrap"><table class="data">\n'
+        # mono-table sets the whole table in monospace, so names that follow
+        # one convention line up and a missing character stands out
+        parts.append('<div class="table-wrap"><table class="data mono-table">\n'
                      '<thead><tr><th>Source</th><th>RA</th><th>Dec</th>'
                      '<th class="num">Detections</th>'
                      '<th class="num">Upper limits</th>'

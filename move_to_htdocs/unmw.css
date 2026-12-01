@@ -75,6 +75,11 @@ table.data td a:hover, table.main td a:hover { color: var(--scarlet-dark); }
 table.data .mono, table.main .mono { font-family: var(--mono); font-size: 14.5px; white-space: nowrap;
   font-variant-numeric: lining-nums tabular-nums; }
 table.data .num, table.main .num { text-align: right; font-variant-numeric: lining-nums tabular-nums; }
+/* a table set entirely in monospace (the monitored-sources index): names that
+   follow one convention, e.g. TCP J03500058+7247467, line up character for
+   character, so a missing or extra character stands out */
+table.mono-table th, table.mono-table td { font-family: var(--mono); font-size: 14.5px; white-space: nowrap;
+  font-variant-numeric: lining-nums tabular-nums; }
 tr.skipped td { color: var(--muted); font-size: 90%; background: var(--panel-2); }
 
 /* key/value block on the source pages */

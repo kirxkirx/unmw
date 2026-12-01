@@ -1398,6 +1398,34 @@ def test_central_index_shows_rounded_coordinates_with_full_tooltip():
         shutil.rmtree(sandbox, ignore_errors=True)
 
 
+def test_central_index_table_is_entirely_monospace():
+    # The whole table - names included - is set in monospace, so names that
+    # follow one convention line up and a missing character stands out.
+    import shutil
+    import nmw_coord_lib as ncl
+    sandbox = tempfile.mkdtemp()
+    try:
+        entry = {'ra': '03:50:00.58', 'dec': '+72:47:46.7',
+                 'name': 'TCP J03500058+7247467 - dwarf nova',
+                 'source_id': 'TCP_J03500058+7247467_-_dwarf_nova',
+                 'line_no': 1}
+        root = nml.monitoring_root(sandbox)
+        os.makedirs(nml.source_dir_path(sandbox, entry['source_id']))
+        nml.rebuild_central_index(sandbox, [entry], None)
+        with open(os.path.join(root, 'index.html')) as fh:
+            page = fh.read()
+        assert '<table class="data mono-table">' in page
+        # every header and body cell of such a table gets the monospace
+        # face, from the stylesheet embedded in the page and from the
+        # fallback style used when the stylesheet is missing
+        rule = re.compile(r'table\.mono-table th, table\.mono-table td \{'
+                          r'[^}]*font-family: [^;}]*mono')
+        assert rule.search(page)
+        assert rule.search(ncl._FALLBACK_CSS)
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Transient-search run verdicts, the rejected-run ingest and the refusal
 # statuses of the forced photometry frame-level checks (nmw_monitoring_lib,

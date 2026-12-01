@@ -124,6 +124,8 @@ _FALLBACK_CSS = """body { font-family: Inter, "Helvetica Neue", Helvetica, Arial
 .topbar { background: #000; color: #fff; padding: 12px 24px; border-bottom: 4px solid #e90802; }
 .topbar a { color: #fff; font-weight: bold; text-decoration: none; margin-right: 18px; }
 .code, pre { font-family: "Red Hat Mono", Menlo, Consolas, monospace; }
+table.mono-table th, table.mono-table td { font-family: "Red Hat Mono", Menlo, Consolas, monospace;
+ white-space: nowrap; }
 a { color: #d60000; }"""
 
 
