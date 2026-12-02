@@ -163,8 +163,8 @@ fi
 
 echo "Lock acquired"
 
-# Write candidate ID to lock file so CGI can identify the current job
-echo "$CANDIDATE_ID" >&200
+# Truncate only after acquiring the lock, keeping the same lock-file inode.
+printf '%s\n' "$CANDIDATE_ID" > "$LOCK_FILE" || exit 1
 
 # --- Clean Up Stale Working Directories ---
 # Safe because we hold the lock - no other fastplot is running
@@ -219,7 +219,9 @@ fi
 echo "Running fastplot.sh with URL: $CANDIDATE_URL"
 echo "Working directory: $FASTPLOT_VAST_WORKDIR"
 
-"$FASTPLOT_VAST_WORKDIR/util/transients/fastplot.sh" "$CANDIDATE_URL"
+IMAGE_DATA_ROOT="${IMAGE_DATA_ROOT:-$DATA_PROCESSING_ROOT}" \
+ IMAGE_QUARANTINE_DIR="${IMAGE_QUARANTINE_DIR:-}" \
+ "$FASTPLOT_VAST_WORKDIR/util/transients/fastplot.sh" "$CANDIDATE_URL"
 FASTPLOT_EXIT_CODE=$?
 
 echo "fastplot.sh exit code: $FASTPLOT_EXIT_CODE"
