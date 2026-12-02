@@ -184,10 +184,15 @@ export REFERENCE_IMAGES=/dataX/kirx/NMW_reference_images_2012
 # Gaia DR2 copy when it finds one (built with lib/install_local_copy_of_GaiaDR2.sh in
 # the VaST directory, 13 GB, and found in lib/catalogs/gaia_dr2 or one of the
 # directories the factory searches, such as /data_ssd/GaiaDR2), and otherwise asks the
-# ESA Gaia archive and CDS VizieR. GAIA_DR2_CLIENT forces a source: local, esa_tap,
+# ESA Gaia archive and CDS VizieR, and as the last resort Gaia DR2 at the GAVO Data
+# Center (dc.g-vo.org, gaia.dr2light). GAIA_DR2_CLIENT forces a source: local, esa_tap,
 # vizquery, none (no known-star check), or tycho2_ucac5 (experimental: the local
 # Tycho-2 and UCAC5 copies).
 #export GAIA_DR2_CLIENT=auto
+# GAVO gives the same answers as ESA and the local copy (checked 2026-12-01) and was
+# added when ESA served a maintenance page while CDS was down. Set this to never ask
+# GAVO; a candidate that no source could check is then kept, as before.
+#export GAIA_DR2_GAVO_FALLBACK=no
 # The second known-star check, against APASS, is off since 2026-11: APASS is served only
 # by CDS VizieR. Set this to use it again when VizieR answers (one more VizieR query per
 # candidate; VaST skips it anyway when it finds VizieR unreachable).
