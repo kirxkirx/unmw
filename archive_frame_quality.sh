@@ -7,21 +7,20 @@
 #   REVIEW  borderline:   moved to <workdir>/frame_quality/review/<reason>/
 #   REJECT  clearly poor: moved to <workdir>/frame_quality/rejected/<reason>/
 #
-# The review and rejected folders hold the frames directly (no subdirectories) plus good/ and
-# bad/, so that a folder can be gone through with
-#   for i in *.fits ;do echo $i ; ~/vast_test/vast/pgfv -- "$i" &>/dev/null && mv -v -- "$i" good/ && continue ; mv -v -- "$i" bad/ ;done
-# A frame put into good/ returns to its good_wcs_fd_images/img_<S>/ with the next --execute run
-# and is never judged again; a frame in bad/ stays there to be deleted by hand. This script
-# never deletes anything.
+# The review and rejected folders hold frames directly plus good/ and bad/.
+# Use review_archive_frames.py for one-key review in pgfv, undo and relabeling.
+# On --execute, a frame sorted into good/ returns to its original upload directory if it
+# passes the elevation and Moon cuts. A frame in bad/ stays available for manual cleanup.
 #
 # Every frame is measured once by VaST's util/archive_frame_quality (one SExtractor pass, the
 # local Tycho-2 catalog, the Sun and Moon positions): the line of results goes to
 # frame_quality/measurements.txt. The verdicts are worked out anew in every run from all the
 # measurements, because they compare each frame with the other frames of its camera and field:
 #
-#  1. twilight: the Sun above TWILIGHT_SUN_ALT_DEG (-18 deg)                    -> REJECT
-#  2. moon:     moonlight brightens the sky at the field by more than
-#               MOON_BRIGHTENING_MAG (1.0 mag; Krisciunas & Schaefer 1991)       -> REJECT
+#  1. low_elevation, moon_separation, moon: field-centre elevation below 15 deg, angular
+#               Moon separation below 30 deg, or predicted Moon brightening above 0.75 mag
+#               (Krisciunas & Schaefer 1991)                                  -> REJECT
+#  2. twilight: the Sun above TWILIGHT_SUN_ALT_DEG (-18 deg)                    -> REJECT
 #  3. no_stars, obstructed, focus, trailed: no Tycho-2 zero point; a cell of the frame that
 #               lost more than half of the Tycho-2 stars it normally shows (clouds, roof, dew);
 #               star images twice the usual size of the camera; elongated star images -> REJECT
@@ -37,8 +36,8 @@
 #  5. a frame that would be kept but is more than FLOOR_BELOW_CAMERA_CLEAR_MAG (1 mag) below
 #               the camera's airmass-corrected clear sky -> REVIEW (the best frames of a field
 #               that is never clear are not kept unseen)
-#  6. a frame that would be kept still needs enough field measurements, low enough airmass,
-#               and a smooth sky background after accounting for patterns that persist in
+#  6. a frame that would be kept still needs enough field measurements and a smooth sky
+#               background after accounting for patterns that persist in
 #               the same field on other nights. Doubtful frames -> REVIEW.
 #
 # Built-in checks stop the run before anything is moved: for every camera, frames taken in
@@ -62,6 +61,8 @@
 # Usage:
 #   ./archive_frame_quality.sh [options]
 #     --execute               move the frames (default: measure and report only)
+#     --geometry-only         recheck visually good frames against the elevation and Moon cuts
+#                             using saved measurements. Add --execute to move the rejects.
 #     --measure-only          measure the new frames and stop (for the first pass over the archive)
 #     --workdir DIR           work directory (default: IMAGE_DATA_ROOT from local_config.sh)
 #     --vast DIR              VaST directory with util/archive_frame_quality
@@ -92,10 +93,8 @@ export LC_ALL
 SCRIPTDIR=$(dirname "$(readlink -f "$0")")
 
 ##### Thresholds #####
-# Archive policy: twilight, moonlight and the floor below the camera's
-# clear sky. The other limits are starting values, to be set from frames sorted by eye.
+# The elevation and Moon limits are shared with the review helper.
 TWILIGHT_SUN_ALT_DEG=-18
-MOON_BRIGHTENING_MAG=1.0
 FLOOR_BELOW_CAMERA_CLEAR_MAG=1.0
 # Limit predicted moonlight in the frames used to fit clear-sky baselines.
 BASELINE_MAX_MOON_BRIGHTENING_MAG=0.5
@@ -110,8 +109,6 @@ REJECT_MIN_PATCH_DEFICIT_MAG=1.0
 REJECT_MIN_CAMERA_DEFICIT_MAG=1.0
 KEEP_MAX_LIM_DEFICIT_MAG=0.5
 REJECT_MIN_LIM_DEFICIT_MAG=1.0
-# At high airmass, even visually poor frames can pass the photometric cuts.
-KEEP_MAX_AIRMASS=2.5
 KEEP_MIN_CELL_FRACTION=0.75
 KEEP_MAX_SKY_RESIDUAL_PERCENT=2.2
 MIN_SKY_REFERENCE_NIGHTS=3
@@ -131,6 +128,8 @@ KFIT_MIN_K=0.02
 KFIT_MAX_K=0.5
 # the built-in checks
 SANITY_MIN_FRAMES=10
+# Compare substantially moonlit frames with dark frames for the sky sanity check.
+SANITY_MOON_BRIGHTENING_MAG=1.0
 SANITY_MIN_SKY_EXCESS_MAG=0.2
 SANITY_MAX_ALT_DIFFERENCE_DEG=0.5
 SANITY_MIN_GOOD_ALT_FRACTION=0.95
@@ -147,6 +146,7 @@ usage() {
 }
 
 EXECUTE=0
+GEOMETRY_ONLY=0
 MEASURE_ONLY=0
 WORKDIR=""
 VAST_DIR=""
@@ -158,6 +158,7 @@ READ_LABELS_DIR=""
 while [ $# -gt 0 ]; do
  case "$1" in
   --execute) EXECUTE=1 ;;
+  --geometry-only) GEOMETRY_ONLY=1 ;;
   --measure-only) MEASURE_ONLY=1 ;;
   --workdir) shift; WORKDIR="${1:-}" ;;
   --vast) shift; VAST_DIR="${1:-}" ;;
@@ -175,7 +176,7 @@ done
 if [ -n "$LABEL_SAMPLE_DIR" ]; then
  [[ "$LABEL_SAMPLE_N" =~ ^[0-9]+$ ]] && [ "$LABEL_SAMPLE_N" -ge 3 ] || die "--make-label-sample wants DIR and a number of frames (3 or more)"
 fi
-for cmd in find awk sort flock readlink mv ln xargs od; do
+for cmd in python3 find awk sort flock readlink mv ln xargs od; do
  command -v "$cmd" >/dev/null 2>&1 || die "required command '$cmd' is not installed"
 done
 
@@ -197,6 +198,17 @@ fi
 [ -n "$WORKDIR" ] || die "no work directory: set IMAGE_DATA_ROOT in local_config.sh or pass --workdir"
 [ -d "$WORKDIR" ] || die "work directory $WORKDIR does not exist"
 WORKDIR=$(readlink -f "$WORKDIR")
+REVIEW_TOOL="$SCRIPTDIR/review_archive_frames.py"
+EXECUTE_ARGS=()
+if [ "$EXECUTE" -eq 1 ]; then
+ EXECUTE_ARGS=(--execute)
+fi
+if [ "$GEOMETRY_ONLY" -eq 1 ]; then
+ if [ "$MEASURE_ONLY" -eq 1 ] || [ -n "$READ_LABELS_DIR" ] || [ -n "$LABEL_SAMPLE_DIR" ]; then
+  die "--geometry-only uses the saved measurements and labels"
+ fi
+ exec python3 "$REVIEW_TOOL" --workdir "$WORKDIR" geometry "${EXECUTE_ARGS[@]}"
+fi
 if [ -z "$VAST_DIR" ]; then
  VAST_DIR=$(read_config_var VAST_REFERENCE_COPY)
 fi
@@ -213,10 +225,10 @@ LABELS="$QUALITY_DIR/labels.txt"
 PENDING_DIR="$QUALITY_DIR/pending"
 [ -d "$GOOD_DIR" ] || die "$GOOD_DIR does not exist - run sort_workdir_images.sh first"
 mkdir -p "$PENDING_DIR" || die "cannot create $PENDING_DIR"
-touch "$MEASUREMENTS" "$LABELS" || die "cannot write in $QUALITY_DIR"
 
-exec 9>"$QUALITY_DIR/.archive_frame_quality.lock" || die "cannot create the lock file"
+exec 9>>"$QUALITY_DIR/.archive_frame_quality.lock" || die "cannot create the lock file"
 flock -n 9 || die "another archive_frame_quality.sh is running"
+touch "$MEASUREMENTS" "$LABELS" || die "cannot write in $QUALITY_DIR"
 
 RUN_STAMP=$(date '+%Y%m%d_%H%M%S')
 WORK_TMP=$(mktemp -d "$QUALITY_DIR/.run_${RUN_STAMP}_XXXXXX") || die "cannot create a temporary directory"
@@ -238,44 +250,13 @@ merge_pending() {
 }
 merge_pending
 
-# The upload directory a measured frame belongs to (from the measurements file)
-img_dir_of_frame() {
- awk -v f="$1" '{ for (i = 1; i <= NF; i++) { if ($i == "frame=" f) { for (j = 1; j <= NF; j++) if (substr($j, 1, 8) == "img_dir=") { print substr($j, 9) ; exit } } } }' "$MEASUREMENTS"
-}
-
 ##### Labels: frames sorted by eye #####
+python3 "$REVIEW_TOOL" --workdir "$WORKDIR" apply-labels --lock-fd 9 "${EXECUTE_ARGS[@]}" || exit 2
+
 add_label() {
  # Arguments: FRAME_NAME good|bad
  printf '%s\t%s\t%s\n' "$1" "$2" "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LABELS"
 }
-N_RETURNED=0
-for SORTED in "$QUALITY_DIR"/review/*/good/*.fits "$QUALITY_DIR"/rejected/*/good/*.fits; do
- [ -f "$SORTED" ] || continue
- NAME=$(basename "$SORTED")
- IMG=$(img_dir_of_frame "$NAME")
- if [ -z "$IMG" ]; then
-  log "WARNING: $SORTED is not in the measurements - left where it is"
-  continue
- fi
- if [ $EXECUTE -eq 1 ]; then
-  if [ -e "$GOOD_DIR/$IMG/$NAME" ]; then
-   log "WARNING: $GOOD_DIR/$IMG/$NAME exists already - $SORTED left where it is"
-   continue
-  fi
-  mkdir -p "$GOOD_DIR/$IMG" && mv -n "$SORTED" "$GOOD_DIR/$IMG/" && [ -f "$GOOD_DIR/$IMG/$NAME" ] || { log "ERROR: could not return $SORTED to $GOOD_DIR/$IMG/"; exit 2; }
-  add_label "$NAME" good
-  N_RETURNED=$((N_RETURNED + 1))
- else
-  log "would return (sorted as good): $SORTED -> $GOOD_DIR/$IMG/"
- fi
-done
-for SORTED in "$QUALITY_DIR"/review/*/bad/*.fits "$QUALITY_DIR"/rejected/*/bad/*.fits; do
- [ -f "$SORTED" ] || continue
- NAME=$(basename "$SORTED")
- if ! awk -F'\t' -v f="$NAME" '$1 == f && $2 == "bad" {found = 1} END {exit found ? 0 : 1}' "$LABELS"; then
-  add_label "$NAME" bad
- fi
-done
 if [ -n "$READ_LABELS_DIR" ]; then
  [ -d "$READ_LABELS_DIR/good" ] || [ -d "$READ_LABELS_DIR/bad" ] || die "$READ_LABELS_DIR has neither good/ nor bad/"
  N_READ=0
@@ -291,7 +272,6 @@ if [ -n "$READ_LABELS_DIR" ]; then
  done
  log "recorded $N_READ labels from $READ_LABELS_DIR"
 fi
-[ $N_RETURNED -gt 0 ] && log "returned $N_RETURNED frames sorted as good to good_wcs_fd_images/"
 
 ##### Measure the new frames #####
 awk '{ for (i = 1; i <= NF; i++) if (substr($i, 1, 6) == "frame=") print substr($i, 7) }' "$MEASUREMENTS" | sort -u > "$WORK_TMP/measured.txt"
@@ -384,11 +364,17 @@ percentiles() {
 # samples for the extinction fit: the raw cell zero points of the dark-time frames per camera
 # and airmass bin. The last label of a frame counts. (The labels are read with getline: the
 # NR == FNR idiom fails when the first file is empty.)
-awk -v twilight="$TWILIGHT_SUN_ALT_DEG" -v moon="$BASELINE_MAX_MOON_BRIGHTENING_MAG" -v kfit_samples="$WORK_TMP/kfit_samples.tsv" -v labels_file="$LABELS" '
+python3 "$REVIEW_TOOL" --workdir "$WORKDIR" geometry-index > "$WORK_TMP/geometry.tsv" || exit 2
+awk -v twilight="$TWILIGHT_SUN_ALT_DEG" -v moon="$BASELINE_MAX_MOON_BRIGHTENING_MAG" \
+ -v kfit_samples="$WORK_TMP/kfit_samples.tsv" -v labels_file="$LABELS" -v geometry_file="$WORK_TMP/geometry.tsv" '
 BEGIN {
  FS = "\n" ; OFS = "\t" ; twilight += 0 ; moon += 0
  while ((getline line < labels_file) > 0) { split(line, l, "\t") ; label[l[1]] = l[2] }
  close(labels_file)
+ while ((getline line < geometry_file) > 0) {
+  split(line, g, "\t") ; geom_verdict[g[1]] = g[2] ; geom_reason[g[1]] = g[3] ; geom_details[g[1]] = g[4]
+ }
+ close(geometry_file)
  printf "" > kfit_samples
 }
 {
@@ -406,7 +392,7 @@ BEGIN {
  lab = (frame in label) ? label[frame] : "none"
  sun = v["sun_alt"] + 0
  dm = v["moon_sky_brightening"] + 0
- dark = (sun <= twilight && dm <= moon) ? 1 : 0
+ dark = (sun <= twilight && dm <= moon && geom_verdict[frame] == "KEEP") ? 1 : 0
  ok = (v["status"] == "OK") ? 1 : 0
  k_tool = v["extinction"] + 0
  nc = split(v["cell_zp_corr"], c, ",")
@@ -437,7 +423,7 @@ BEGIN {
   if (ha < 0) ha += 360
   side = (ha < 180 ? "rising" : "setting")
  }
- print frame, v["img_dir"], camera, field, v["status"], v["sun_alt"], v["moon_sky_brightening"], v["lim_mag"], v["fwhm"], v["elongation"], v["sky_rate"], v["center_alt"], v["header_centalt"], lab, v["center_airmass"], raw, v["cell_airmass"], v["cell_found"], dark, ok, k_tool, v["cells"], v["cell_sky"], side, night
+ print frame, v["img_dir"], camera, field, v["status"], v["sun_alt"], v["moon_sky_brightening"], v["lim_mag"], v["fwhm"], v["elongation"], v["sky_rate"], v["center_alt"], v["header_centalt"], lab, v["center_airmass"], raw, v["cell_airmass"], v["cell_found"], dark, ok, k_tool, v["cells"], v["cell_sky"], side, night, geom_verdict[frame], geom_reason[frame], geom_details[frame]
 }' "$MEASUREMENTS" > "$WORK_TMP/frames_raw.tsv" || die "could not parse frame measurements"
 
 # The extinction coefficient of every camera: a straight line through the clear-sky upper
@@ -468,7 +454,7 @@ END {
 # Pass 2: the zero points corrected with the fitted extinction coefficient (the median of the
 # cells for the frame), the airmass-corrected limiting magnitude and the found fractions of
 # the cells (frames.tsv), and the samples of the baselines (samples.tsv)
-awk -F'\t' -v kfit_file="$WORK_TMP/kfit.tsv" -v samples="$WORK_TMP/samples.tsv" -v twilight="$TWILIGHT_SUN_ALT_DEG" -v moon="$MOON_BRIGHTENING_MAG" '
+awk -F'\t' -v kfit_file="$WORK_TMP/kfit.tsv" -v samples="$WORK_TMP/samples.tsv" -v twilight="$TWILIGHT_SUN_ALT_DEG" -v moon="$SANITY_MOON_BRIGHTENING_MAG" '
 function median_of_list(list,   n, a, i, j, t, cnt, s) {
  n = split(list, a, ",") ; cnt = 0 ; split("", s)
  for (i = 1; i <= n; i++) if (a[i] != "NA") { cnt++ ; s[cnt] = a[i] + 0 }
@@ -516,7 +502,7 @@ BEGIN {
   else if (dm > moon) print "SKY\t" camera "|moon\t" $11 > samples
   else if (dm < 0.05) print "SKY\t" camera "|dark\t" $11 > samples
  }
- print frame, $2, camera, field, $5, $6, $7, zp, lim, $9, $10, $11, $12, $13, lab, cells, found, sprintf("%.4f", k), $22, $23, $24, $25, $15
+ print frame, $2, camera, field, $5, $6, $7, zp, lim, $9, $10, $11, $12, $13, lab, cells, found, sprintf("%.4f", k), $22, $23, $24, $25, $15, $26, $27, $28
 }' "$WORK_TMP/frames_raw.tsv" > "$WORK_TMP/frames.tsv" || die "could not fit field measurements"
 percentiles < "$WORK_TMP/samples.tsv" > "$WORK_TMP/baselines.tsv"
 
@@ -524,14 +510,14 @@ percentiles < "$WORK_TMP/samples.tsv" > "$WORK_TMP/baselines.tsv"
 # frames.tsv: 1 frame 2 img_dir 3 camera 4 field 5 status 6 sun_alt 7 moon_brightening 8 zp_corr
 # 9 lim_corr 10 fwhm 11 elongation 12 sky_rate 13 center_alt 14 header_centalt 15 label
 # 16 cell zp_corr 17 cell found fraction 18 extinction 19 cell grid 20 cell sky
-# 21 meridian side 22 observing night 23 center airmass
-awk -F'\t' -v twilight="$TWILIGHT_SUN_ALT_DEG" -v moon="$MOON_BRIGHTENING_MAG" \
+# 21 meridian side 22 observing night 23 center airmass 24–26 geometry verdict, reason, details
+awk -F'\t' -v twilight="$TWILIGHT_SUN_ALT_DEG" \
  -v floor_mag="$FLOOR_BELOW_CAMERA_CLEAR_MAG" -v keep_median="$KEEP_MAX_MEDIAN_DEFICIT_MAG" -v reject_median="$REJECT_MIN_MEDIAN_DEFICIT_MAG" \
  -v keep_patch="$KEEP_MAX_PATCH_DEFICIT_MAG" -v reject_patch="$REJECT_MIN_PATCH_DEFICIT_MAG" \
  -v reject_cam="$REJECT_MIN_CAMERA_DEFICIT_MAG" \
  -v keep_lim="$KEEP_MAX_LIM_DEFICIT_MAG" -v reject_lim="$REJECT_MIN_LIM_DEFICIT_MAG" -v keep_found="$KEEP_MAX_FOUND_DEFICIT" \
  -v reject_found="$REJECT_MIN_FOUND_DEFICIT" -v pair_max="$PAIR_MAX_ZP_DIFFERENCE_MAG" -v fwhm_factor="$FOCUS_MAX_FWHM_FACTOR" \
- -v keep_airmass="$KEEP_MAX_AIRMASS" -v keep_cell_fraction="$KEEP_MIN_CELL_FRACTION" \
+ -v keep_cell_fraction="$KEEP_MIN_CELL_FRACTION" \
  -v keep_sky="$KEEP_MAX_SKY_RESIDUAL_PERCENT" -v min_sky_nights="$MIN_SKY_REFERENCE_NIGHTS" \
  -v trailed="$TRAILED_MIN_ELONGATION" -v min_field="$MIN_FIELD_FRAMES" -v baselines_file="$WORK_TMP/baselines.tsv" '
 function sort_values(values, n,   i, j, v) {
@@ -599,10 +585,10 @@ function subtract_sky_reference(i, pattern, n,   group, j, ref, count, candidate
  return count
 }
 BEGIN {
- twilight += 0 ; moon += 0 ; floor_mag += 0 ; keep_median += 0 ; reject_median += 0 ; keep_patch += 0 ; reject_patch += 0
+ twilight += 0 ; floor_mag += 0 ; keep_median += 0 ; reject_median += 0 ; keep_patch += 0 ; reject_patch += 0
  reject_cam += 0 ; keep_lim += 0 ; reject_lim += 0
  keep_found += 0 ; reject_found += 0 ; pair_max += 0 ; fwhm_factor += 0 ; trailed += 0 ; min_field += 0
- keep_airmass += 0 ; keep_cell_fraction += 0 ; keep_sky += 0 ; min_sky_nights += 0
+ keep_cell_fraction += 0 ; keep_sky += 0 ; min_sky_nights += 0
  while ((getline line < baselines_file) > 0) {
   split(line, b, "\t") ; key = b[1] "|" b[2]
   n_base[key] = b[3] ; median_base[key] = b[4] ; pct_base[key] = b[5]
@@ -630,11 +616,12 @@ BEGIN {
   d = usual - ff[i]
   if (d > max_found_deficit) max_found_deficit = d
  }
- if (lab == "good") { verdict = "KEEP" ; reason = "sorted_as_good" }
- else if (lab == "bad") { verdict = "REJECT" ; reason = "sorted_as_bad" }
- else if (sun > twilight) { verdict = "REJECT" ; reason = "twilight" ; details = "sun_alt=" sun }
- else if (dm > moon) { verdict = "REJECT" ; reason = "moon" ; details = "moon_sky_brightening=" dm }
+ if (lab == "bad") { verdict = "REJECT" ; reason = "sorted_as_bad" }
+ else if ($24 == "REJECT") { verdict = "REJECT" ; reason = $25 ; details = $26 }
+ else if (sun > twilight && lab != "good") { verdict = "REJECT" ; reason = "twilight" ; details = "sun_alt=" sun }
+ else if ($24 == "KEEP" && lab == "good") { verdict = "KEEP" ; reason = "sorted_as_good" }
  else if (status != "OK" || zp == "NA") { verdict = "REJECT" ; reason = "no_stars" }
+ else if ($24 != "KEEP") { verdict = "REVIEW" ; reason = "missing_geometry" ; details = $26 }
  else if (max_found_deficit >= reject_found) { verdict = "REJECT" ; reason = "obstructed" ; details = "max_found_deficit=" sprintf("%.3f", max_found_deficit) }
  else if (fwhm != "NA" && cam_fwhm != "NA" && fwhm + 0 > fwhm_factor * cam_fwhm) { verdict = "REJECT" ; reason = "focus" ; details = "fwhm=" fwhm " camera_median=" cam_fwhm }
  else if (elong != "NA" && elong + 0 > trailed) { verdict = "REJECT" ; reason = "trailed" ; details = "elongation=" elong }
@@ -698,6 +685,7 @@ BEGIN {
    }
   }
  }
+ f_geometry[nf] = $24
  f_frame[nf] = frame ; f_img[nf] = img ; f_verdict[nf] = verdict ; f_reason[nf] = reason ; f_camera[nf] = camera ; f_field[nf] = field ; f_details[nf] = details ; f_zp[nf] = zp ; f_lab[nf] = lab
 }
 END {
@@ -716,13 +704,12 @@ END {
   }
   f_details[i] = f_details[i] " sky_residual_pct=" sprintf("%.3f", raw_span) " sky_excess_pct=" sprintf("%.3f", excess) " sky_reference_nights=" refs_used " airmass=" f_airmass[i]
   if (excess > keep_sky) { f_verdict[i] = "REVIEW" ; f_reason[i] = "sky_structure" }
-  else if (f_airmass[i] > keep_airmass) { f_verdict[i] = "REVIEW" ; f_reason[i] = "high_airmass" }
  }
  # the two (or more) frames of an upload: the worse one goes to review when they disagree
  for (i = 1; i <= nf; i++) {
   if (f_verdict[i] != "KEEP" || f_zp[i] == "NA" || f_lab[i] == "good") continue
   for (j = 1; j <= nf; j++) {
-   if (j == i || f_img[j] != f_img[i] || f_zp[j] == "NA") continue
+   if (j == i || f_img[j] != f_img[i] || f_zp[j] == "NA" || f_geometry[j] != "KEEP") continue
    if (f_zp[j] - f_zp[i] > pair_max) { f_verdict[i] = "REVIEW" ; f_reason[i] = "pair_mismatch" ; f_details[i] = f_details[i] " pair_difference=" sprintf("%.3f", f_zp[j] - f_zp[i]) }
   }
  }
@@ -781,7 +768,8 @@ log "verdicts of $(wc -l < "$WORK_TMP/verdicts.tsv" | tr -d ' ') measured frames
 awk -F'\t' '{ n[$5 " " $3 " " $4]++ } END { for (k in n) printf "  %-60s %d\n", k, n[k] }' "$WORK_TMP/verdicts.tsv" | sort
 
 # The frames that are still in good_wcs_fd_images/ and have to move
-awk -F'\t' '$3 == "REVIEW" || $3 == "REJECT"' "$WORK_TMP/verdicts.tsv" | while IFS=$'\t' read -r FRAME IMG VERDICT REASON CAMERA FIELD DETAILS; do
+awk -F'\t' '$3 == "REVIEW" || $3 == "REJECT" {print $1 "\t" $2 "\t" $3 "\t" $4}' "$WORK_TMP/verdicts.tsv" |
+ while IFS=$'\t' read -r FRAME IMG VERDICT REASON; do
  if [ -f "$GOOD_DIR/$IMG/$FRAME" ]; then
   printf '%s\t%s\t%s\t%s\n' "$FRAME" "$IMG" "$VERDICT" "$REASON"
  fi
@@ -852,11 +840,12 @@ while IFS=$'\t' read -r FRAME IMG VERDICT REASON; do
   DEST="$QUALITY_DIR/rejected/$REASON"
  fi
  mkdir -p "$DEST/good" "$DEST/bad" || { log "ERROR: cannot create $DEST"; exit 2; }
- if [ -e "$DEST/$FRAME" ]; then
+ if [ -e "$DEST/$FRAME" ] || [ -L "$DEST/$FRAME" ]; then
   log "WARNING: $DEST/$FRAME exists already - $GOOD_DIR/$IMG/$FRAME left where it is"
   continue
  fi
- if ! mv -n "$GOOD_DIR/$IMG/$FRAME" "$DEST/" || [ ! -f "$DEST/$FRAME" ]; then
+ if ! mv -nT -- "$GOOD_DIR/$IMG/$FRAME" "$DEST/$FRAME" ||
+    [ -e "$GOOD_DIR/$IMG/$FRAME" ] || [ -L "$GOOD_DIR/$IMG/$FRAME" ] || [ ! -f "$DEST/$FRAME" ]; then
   log "ERROR: could not move $GOOD_DIR/$IMG/$FRAME to $DEST/"
   exit 2
  fi

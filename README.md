@@ -576,6 +576,37 @@ it would leave less free disk than the transient pipeline's own floor
 (`WARN_ON_LOW_DISK_SPACE_HARDLIMIT_KB`, default 5 GB, below which
 `autoprocess.sh` stops) plus 1 GiB.
 
+# Archive frame-quality review
+
+`archive_frame_quality.sh` rejects FITS frames below 15° elevation, less than
+30° from the Moon at the field centre, or with over 0.75 mag of predicted
+Moon sky brightening. The angular cut applies at any Moon altitude. These
+cuts also govern the return of frames marked good in visual review.
+
+Use `review_archive_frames.py` from a graphical terminal for pgfv review. X
+marks a frame good and Q marks it bad. Either key advances to the next frame.
+Use `undo` in another terminal to reverse the last click, or pass a FITS
+basename to undo a specific decision. Use `relabel` for older decisions.
+
+```sh
+python3 review_archive_frames.py --workdir "$workdir" review sky_structure
+python3 review_archive_frames.py --workdir "$workdir" undo
+python3 review_archive_frames.py --workdir "$workdir" relabel "$frame" good
+```
+
+Omit the review reason to open all pending REVIEW frames. Relabeling or undo
+that moves a FITS out of or into the archive requires write access to the
+archive upload directory. To apply staged decisions, run
+`python3 review_archive_frames.py --workdir "$workdir" apply-labels --execute`
+as the archive owner. Eligible good frames return to their original upload
+directories and the visual decisions stay in `frame_quality/labels.txt`.
+
+`./archive_frame_quality.sh --workdir "$workdir" --geometry-only` previews
+the same cuts against already archived visual good selections and any staged
+good frames using cached measurements. Add `--execute` as the archive owner
+to move the affected FITS into `frame_quality/rejected/` and record a
+`geometry_moves_*.tsv` manifest.
+
 # Housekeeping: pruning old per-request result directories
 
 The coordinate-search, forced-photometry and archival-photometry pages leave
