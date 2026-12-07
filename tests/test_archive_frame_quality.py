@@ -32,11 +32,11 @@ def helper(workdir, *args, check=True):
     )
 
 
-def classifier(workdir, *args):
+def classifier(workdir, *args, check=True):
     return subprocess.run(
         ["bash", REPO / "archive_frame_quality.sh", "--workdir", workdir,
          "--vast", workdir.parent / "vast", *args],
-        text=True, capture_output=True, check=True,
+        text=True, capture_output=True, check=check,
     )
 
 
@@ -74,15 +74,18 @@ def test_geometry_cutoffs_override_visual_acceptance_in_regular_run(workdir):
         "low_elevation": frame(workdir, "alt", archive, "good", center_alt="14.999"),
         "moon_separation": frame(workdir, "sep", archive, "good", moon_separation="29.999"),
         "moon": frame(workdir, "bright", archive, "good", moon_sky_brightening="0.7501"),
+        "twilight": frame(workdir, "twilight", archive, "good", sun_alt="-17.999"),
     }
-    boundary = frame(workdir, "boundary", archive, "good")
+    boundary = frame(workdir, "boundary", archive, "good", sun_alt="-18")
     missing = frame(workdir, "missing", archive, "good", moon_separation="NA")
     clear = [frame(workdir, i, archive, moon_sky_brightening="0") for i in range(5)]
-    classifier(workdir, "--execute")
+    result = classifier(workdir, "--execute", check=False)
+    assert result.returncode == 2, (result.stdout, result.stderr)  # missing geometry retry uses a failing fixture
     quality = workdir / "frame_quality"
     assert boundary.is_file()
     assert all(path.is_file() for path in clear)
-    assert (quality / "review" / "missing_geometry" / missing.name).is_file()
+    assert (quality / "review" / "img_test" / missing.name).is_file()
+    assert (quality / "pending" / (missing.name + ".afq.err")).is_file()
     for reason, path in rejected.items():
         assert not path.exists()
         assert (quality / "rejected" / reason / path.name).is_file()
@@ -174,3 +177,94 @@ def test_relabel_handles_lock_contention_and_destination_conflict(workdir):
     assert "Destination already exists" in result.stderr
     assert source.is_file() and conflict.is_symlink()
     assert effective_label(workdir, source.name) == "bad"
+
+
+def test_uniform_loss_and_independent_clear_nights(workdir):
+    archive = "good_wcs_fd_images/img_test"
+    common = dict(moon_sky_brightening="0", center_ra="100", center_dec="5", site_lon="0")
+    for i in range(8):
+        frame(workdir, f"reference{i}", archive, "good", jd=str(2461000.1 + i // 2), **common)
+    own_night = "2461001.1"
+    uniform = frame(workdir, "uniform", archive, jd=own_night, cell_zp_corr=",".join(["19"] * 9),
+                    cell_found=",".join(["3/10"] * 9), lim_mag="14.5", **common)
+    patchy = frame(workdir, "patchy", archive, jd=own_night, cell_zp_corr=",".join(["18"] * 4 + ["20"] * 5),
+                   **common)
+    twilight = frame(workdir, "day", archive, "good", sun_alt="-16", jd=own_night, **common)
+    classifier(workdir)
+    quality = workdir / "frame_quality"
+    verdicts, = quality.glob("verdicts_*.tsv")
+    with verdicts.open() as stream:
+        rows = {row[0]: row for row in csv.reader(stream, delimiter="\t")}
+    assert rows[uniform.name][2:4] == ["REVIEW", "transparency"]
+    assert "relative_patch_mag=0.000" in rows[uniform.name][6]
+    assert "visual_reference_nights=3" in rows[uniform.name][6]
+    assert "clear_reference=wcs_fd_Test" in rows[uniform.name][6]
+    assert rows[patchy.name][2:4] == ["REJECT", "clouds"]
+    assert rows[twilight.name][2:4] == ["REJECT", "twilight"]
+
+
+def test_review_index_refreshes_after_measurement_replacement(workdir, monkeypatch):
+    import review_archive_frames as review
+
+    source = frame(workdir, "cache", "frame_quality/review/transparency")
+    quality = workdir / "frame_quality"
+    index = review.MeasurementIndex(quality)
+    reads = []
+    original = review.read_measurements
+
+    def count_reads(directory):
+        reads.append(directory)
+        return original(directory)
+
+    monkeypatch.setattr(review, "read_measurements", count_reads)
+    assert index.get(source.name)[1].verdict == "KEEP"
+    assert index.get(source.name)[1].verdict == "KEEP"
+    cache = quality / "measurements.txt"
+    replacement = quality / "replacement"
+    replacement.write_text(cache.read_text().replace("sun_alt=-30", "sun_alt=-17"))
+    replacement.replace(cache)
+    assert index.get(source.name)[1].reason == "twilight"
+    assert reads == [quality, quality]
+
+
+def test_followup_uses_two_independent_primary_uploads_and_preserves_visual_decisions(tmp_path):
+    from archive_quality_context import contextual_verdicts, primary_review_origins
+
+    rows, measurements, decisions = [], [], {}
+
+    def add(name, upload, minutes, verdict, label="none", ra="359", camera="A"):
+        rows.append([name, upload, verdict, "transparency" if verdict == "REVIEW" else "clear", camera, "field", ""])
+        measurements.append(dict(frame=name, status="OK", jd=str(2461000.5 + minutes / 1440), center_ra=ra, center_dec="0",
+                                 site_lon="0", center_alt="35", sun_alt="-25", moon_separation="45",
+                                 moon_sky_brightening="0"))
+        decisions[name] = label
+
+    add("a", "first", -14, "REVIEW", "bad")
+    add("b", "second", 11, "REVIEW", "bad", "1")
+    add("mate", "first", -13, "KEEP")
+    add("target", "third", 0, "KEEP")
+    add("human", "fourth", -1, "KEEP", "good")
+    add("distant", "fifth", 0, "KEEP", ra="80")
+    add("late", "sixth", 80, "KEEP")
+    add("othercam", "seventh", 0, "KEEP", camera="B")
+    add("secondary", "secondary", 1, "REVIEW", "good")
+    with (tmp_path / "moves_1.tsv").open("w") as stream:
+        stream.write("time\tframe\tfrom\tto\tverdict\treason\n")
+        for name, reason in (("a", "transparency"), ("b", "sky_structure"), ("secondary", "nearby_bad_uploads")):
+            stream.write(f"then\t{name}\told\t/quality/review/{reason}\tREVIEW\t{reason}\n")
+    origins = primary_review_origins(tmp_path)
+
+    def judged():
+        return {r[0]: r for r in contextual_verdicts(rows, decisions, origins, measurements)}
+
+    result = judged()
+    assert result["mate"][2:4] == ("REVIEW", "reviewed_bad_mate")
+    assert result["target"][2:4] == ("REVIEW", "nearby_bad_uploads")
+    assert "review_evidence=a,b" in result["target"][6]
+    assert result["human"][3] == "sorted_as_good"
+    assert all(result[name][2] == "KEEP" for name in ("distant", "late", "othercam"))
+    add("mixed", "second", 12, "REVIEW", "good")
+    origins.add("mixed")
+    assert judged()["target"][2] == "KEEP"
+    (tmp_path / "label_sources.tsv").write_text("2026-12-07\ta\tnone\tbad\t/samples/batch\n")
+    assert "a" not in primary_review_origins(tmp_path)

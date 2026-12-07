@@ -12,7 +12,8 @@
 # least --min-age-hours ago (default 48) is sorted by its summary row:
 #
 #  GOOD   status OK           -> the wcs_fd_* FITS files (fully calibrated
-#          images) go to <good>/img_<S>/; every other file of the directory
+#          images) go to <staging>/img_<S>/ for archive quality checks;
+#          every other file of the directory
 #          (raw frames, fd_* frames, catalogs) goes to <other>/img_<S>/
 #  NOREF  not OK, error "ERROR: too few refereence images for the field ..."
 #          (no reference images for this field - the frames cannot be
@@ -21,14 +22,10 @@
 #          excluded from the combined report) -> the whole directory to
 #          <other>/img_<S>/
 #
-# By default the three directories are created inside the work directory:
-#   good_wcs_fd_images/  no_reference_image/  other_images_to_delete/
-# so the moves are instant renames on the same filesystem. Forced photometry
-# measures frames in good_wcs_fd_images/ and Fastplot checks all three
-# destinations under the work directory and IMAGE_QUARANTINE_DIR.
-# The img_<S> names are kept, so good_wcs_fd_images/ has the uploads-style
-# layout that IMAGE_QUARANTINE_DIR expects should it be moved to a big disk
-# later.
+# The default destinations are frame_quality/review/, no_reference_image/,
+# and other_images_to_delete/ under the work directory. Keep the img_<S>
+# names for measurement, restoration to good_wcs_fd_images/, and Fastplot.
+# A destination can be a symlink to another drive.
 #
 # A directory that cannot be judged safely is left in place and reported: a
 # file in it is younger than --min-age-hours, a vast_* working copy of its run
@@ -43,12 +40,12 @@
 # The run ends by listing the destination directories that received files,
 # with the number of files and GiB placed in each - also when a failed move
 # stops it; a dry run lists where --execute would place them.
-# sort_workdir_images_logs/manifest_*.tsv in the work directory records the
-# moves file by file.
+# sort_workdir_images_logs/manifest_*.tsv records the source, destination
+# and outcome of each attempted move.
 #
 # DRY RUN BY DEFAULT. Nothing is moved without --execute. Run as the owner of
-# the work directory (sudo -u apache) or as root, by hand or from cron; a lock
-# file keeps two runs from overlapping. Cron example (daily at noon):
+# the work directory (sudo -u apache) or as root, by hand or from cron. The
+# execute lock also excludes archive quality moves. Cron example (daily at noon):
 #   0 12 * * * apache cd /var/www/tau.kirx.net/cgi-bin/unmw && ./sort_workdir_images.sh --execute > uploads/sort_workdir_images_cron.txt 2>&1
 # Never a CGI entry point: it refuses to run in a CGI environment and
 # .htaccess denies web access to every .sh file.
@@ -60,13 +57,13 @@
 #     --summary-dir DIR         directory holding the *_summary.html files and the results_*/vast_* directories
 #                               when it differs from the work directory (default: DATA_PROCESSING_ROOT
 #                               from local_config.sh, else the work directory)
-#     --good DIR                destination of the good wcs_fd_ images (default: <workdir>/good_wcs_fd_images)
+#     --good DIR                staging destination for wcs_fd_ images (default: <workdir>/frame_quality/review)
 #     --noref DIR               destination of the no-reference-image directories (default: <workdir>/no_reference_image)
 #     --other DIR               destination of everything else (default: <workdir>/other_images_to_delete)
 #     --min-age-hours N         leave directories with files younger than N hours (default 48)
 #     --limit N                 move at most N directories in this run
 #     --only GOOD|NOREF|OTHER   move only the directories of this category
-#     --keep-catalogs           keep the fd_*.cat/.cat.aperture sidecars with the good images
+#     --keep-catalogs           stage the fd_*.cat/.cat.aperture sidecars with the solved images
 #     --too-many-candidates-as-good
 #                               treat ERROR rows caused only by the combined-report candidate
 #                               limit ("too many candidates ...") as GOOD
@@ -175,7 +172,8 @@ WORKDIR=$(readlink -f "$WORKDIR")
 SUMMARY_DIR=$(readlink -f "$SUMMARY_DIR")
 SEARCH_DIRS=( "$WORKDIR" )
 [ "$SUMMARY_DIR" = "$WORKDIR" ] || SEARCH_DIRS+=( "$SUMMARY_DIR" )
-[ -n "$DEST_GOOD" ] || DEST_GOOD="$WORKDIR/good_wcs_fd_images"
+QUALITY_DIR="$WORKDIR/frame_quality"
+[ -n "$DEST_GOOD" ] || DEST_GOOD="$QUALITY_DIR/review"
 [ -n "$DEST_NOREF" ] || DEST_NOREF="$WORKDIR/no_reference_image"
 [ -n "$DEST_OTHER" ] || DEST_OTHER="$WORKDIR/other_images_to_delete"
 LOG_DIR="$WORKDIR/sort_workdir_images_logs"
@@ -200,12 +198,12 @@ check_destination "--other" "$DEST_OTHER"
 
 MIN_AGE_SEC=$((MIN_AGE_HOURS * 3600))
 NOW=$(date +%s)
-RUN_STAMP=$(date +%Y%m%d_%H%M%S)
+RUN_STAMP=$(date '+%Y%m%d_%H%M%S_%N')
 
 echo "sort_workdir_images.sh $(date '+%Y-%m-%d %H:%M:%S %Z') $( [ $EXECUTE -eq 1 ] && echo EXECUTE || echo 'DRY RUN (nothing is moved; add --execute)')"
 echo "work directory: $WORKDIR"
 [ "$SUMMARY_DIR" = "$WORKDIR" ] || echo "summaries, results_* and vast_* also searched in: $SUMMARY_DIR"
-echo "good wcs_fd_ images -> $DEST_GOOD"
+echo "stage solved wcs_fd_ images -> $DEST_GOOD"
 echo "no reference image  -> $DEST_NOREF"
 echo "everything else     -> $DEST_OTHER"
 echo "minimum age ${MIN_AGE_HOURS} h; keep catalogs with good images: $KEEP_CATALOGS; too-many-candidates rows as good: $TOO_MANY_AS_GOOD"
@@ -379,7 +377,7 @@ list_destinations() {
 
 echo
 echo "img_* directories: $N_IMG"
-echo "GOOD  ${CNT[GOOD]} dirs: $(gib ${BYTES[GOOD_good]}) of wcs_fd_ images -> good; $(gib ${BYTES[GOOD_other]}) of other files -> other"
+echo "GOOD  ${CNT[GOOD]} dirs: $(gib ${BYTES[GOOD_good]}) of solved files -> staging; $(gib ${BYTES[GOOD_other]}) of other files -> other"
 echo "NOREF ${CNT[NOREF]} dirs: $(gib ${BYTES[NOREF]}) -> no reference image"
 echo "OTHER ${CNT[OTHER]} dirs: $(gib ${BYTES[OTHER]}) -> other"
 echo "left in place: ${CNT[SKIP]} dirs"
@@ -412,6 +410,9 @@ fi
 [ -w "$WORKDIR" ] || die "the work directory is not writable by $(id -un) - run as its owner (sudo -u apache) or as root"
 exec 9>"$WORKDIR/.sort_workdir_images.lock" || die "cannot create the lock file"
 flock -n 9 || die "another sort_workdir_images.sh is running"
+mkdir -p "$QUALITY_DIR" || die "cannot create $QUALITY_DIR"
+exec 8>>"$QUALITY_DIR/.archive_frame_quality.lock" || die "cannot open the archive quality lock file"
+flock -n 8 || die "archive frame quality operation in progress"
 for dir in "$DEST_GOOD" "$DEST_NOREF" "$DEST_OTHER" "$LOG_DIR"; do
  if [ ! -d "$dir" ]; then
   mkdir -p "$dir" || die "cannot create $dir"
@@ -425,7 +426,7 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" | tee -a "$LOG"; }
 # stop <reason>: a move failed - end the run with exit code 2, listing where
 # the files moved until then went
 stop() { log "STOP: $*"; list_destinations; exit 2; }
-printf 'time\tcategory\timg_dir\tfile\tbytes\tdestination\n' > "$MANIFEST"
+printf 'time\tcategory\timg_dir\tfile\tbytes\tdestination\tsource\tstatus\n' > "$MANIFEST" || die "cannot create $MANIFEST"
 cp "$PLAN" "$LOG_DIR/plan_${RUN_STAMP}.tsv"
 log "start: workdir=$WORKDIR good=$DEST_GOOD noref=$DEST_NOREF other=$DEST_OTHER min_age=${MIN_AGE_HOURS}h limit=$LIMIT only=${ONLY:-all} keep_catalogs=$KEEP_CATALOGS user=$(id -un)"
 
@@ -434,25 +435,30 @@ log "start: workdir=$WORKDIR good=$DEST_GOOD noref=$DEST_NOREF other=$DEST_OTHER
 # overwriting an existing file; a name that already exists at the destination
 # stays in place and stops the run.
 move_files() {
- local cat="$1" name="$2" src="$3" list="$5" dest="$4/$2" f size
+ local cat="$1" name="$2" src="$3" list="$5" dest="$4/$2" f size status
  [ -s "$list" ] || return 0
  if [ ! -d "$dest" ]; then
   mkdir -p "$dest" || stop "cannot create $dest"
   chown --reference="$src" "$dest" 2>/dev/null || true
-  chmod --reference="$src" "$dest" 2>/dev/null || true
+  # Keep frame_quality's inherited ACL on staged uploads.
+  if [ "$4" != "$QUALITY_DIR/review" ]; then
+   chmod --reference="$src" "$dest" 2>/dev/null || true
+  fi
  fi
  while IFS= read -r -d '' f; do
-  if [ -e "$dest/$f" ]; then
-   stop "$dest/$f already exists - not overwriting; $src/$f left in place, please inspect"
-  fi
   size=$(stat -c %s -- "$src/$f" 2>/dev/null) || size='?'
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$cat" "$name" "$f" "$size" "$dest" >> "$MANIFEST"
-  if ! mv -n -- "$src/$f" "$dest/$f"; then
-   stop "cannot move $src/$f to $dest/ - rerun to resume"
+  status=moved
+  if [ ! -f "$src/$f" ] || [ -L "$src/$f" ]; then
+   status=error
+  elif [ -e "$dest/$f" ] || [ -L "$dest/$f" ]; then
+   status=conflict
+  elif ! mv -nT -- "$src/$f" "$dest/$f" || [ -e "$src/$f" ] || [ -L "$src/$f" ] || [ ! -f "$dest/$f" ] || [ -L "$dest/$f" ]; then
+   status=error
   fi
-  # counted once it has left the source (mv -n skips an existing name silently)
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$cat" "$name" "$f" "$size" "$dest" "$src" "$status" >> "$MANIFEST" || stop "cannot update $MANIFEST"
+  [ "$status" = moved ] || stop "$status: $src/$f -> $dest/$f - inspect and rerun"
   case "$size" in ''|*[!0-9]*) size=0 ;; esac
-  [ -e "$src/$f" ] || count_placed "$4" 1 "$size"
+  count_placed "$4" 1 "$size"
  done < "$list"
 }
 

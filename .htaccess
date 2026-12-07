@@ -47,6 +47,10 @@ Options +ExecCGI
     Require all denied
 </FilesMatch>
 
+<FilesMatch "^(review_archive_frames|archive_geometry_precheck|archive_quality_(context|queue|sample))\.py$">
+    Require all denied
+</FilesMatch>
+
 # These files carry deployment settings, private notes, or repository data.
 <FilesMatch "^(local_config\.sh.*|HANDOFF\.md|\.git.*|\.env.*)$">
     Require all denied

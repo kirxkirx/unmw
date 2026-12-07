@@ -578,34 +578,84 @@ it would leave less free disk than the transient pipeline's own floor
 
 # Archive frame-quality review
 
-`archive_frame_quality.sh` rejects FITS frames below 15° elevation, less than
-30° from the Moon at the field centre, or with over 0.75 mag of predicted
-Moon sky brightening. The angular cut applies at any Moon altitude. These
-cuts also govern the return of frames marked good in visual review.
-
-Use `review_archive_frames.py` from a graphical terminal for pgfv review. X
-marks a frame good and Q marks it bad. Either key advances to the next frame.
-Use `undo` in another terminal to reverse the last click, or pass a FITS
-basename to undo a specific decision. Use `relabel` for older decisions.
+Run the sorter and classifier from the same installed checkout as the work
+directory owner (on tau, `apache`). The sorter puts newly solved frames in
+`frame_quality/review/img_<upload>/`. The classifier publishes accepted frames
+in `good_wcs_fd_images/img_<upload>/`. Both tools start in preview mode.
+To put staging on another drive, link the review directory or an upload
+directory there. Deploy the archive-aware VaST `util/transients/fastplot.sh`
+with the sorter so charts can find staged, approved and rejected images.
 
 ```sh
-python3 review_archive_frames.py --workdir "$workdir" review sky_structure
+./sort_workdir_images.sh --workdir "$workdir" --execute
+./archive_frame_quality.sh --workdir "$workdir" --vast "$vast"
+./archive_frame_quality.sh --workdir "$workdir" --vast "$vast" --execute
+```
+
+A frame needs elevation ≥15°, Moon separation ≥30° at the field centre,
+predicted Moon brightening ≤0.75 mag, and Sun altitude ≤−18°. These limits
+also apply to visual approvals. With Astropy and NumPy available, QA uses
+VaST's exposure-midpoint and ephemeris utilities before stellar extraction.
+Set `AFQ_GEOMETRY_PYTHON` to the archive Python interpreter when running outside
+its virtual environment. Full VaST measurement handles ambiguous geometry and
+platforms without the optional packages. A failed extraction leaves the FITS
+pending, reports an error and retries on the next run.
+
+Preview produces `frame_quality/plan_*.tsv` and `verdicts_*.tsv`.
+Execution checks the measured sky brightness and pointing before reconciling
+the physical folders and writing `moves_*.tsv`. Files already awaiting a
+human cloud decision stay in review when the automatic verdict improves.
+Former automatic rejects that now qualify for another look also require
+a human decision. Visual bad files and their labels remain available.
+
+Review in a graphical terminal as the observer (on tau, `kirx`). X accepts
+the displayed target and Q rejects it. Ctrl+C pauses the session. The next
+run resumes with the remaining frames. Milky Way structure and uniform
+attenuation can be acceptable. Look for patchy extinction or stellar losses
+that vary across the field. The `--with-context` option opens available
+comparison images first. X or Q closes a comparison without recording a
+decision. A field template requires visually approved references from three
+other dark nights, on the same camera and meridian side. The visual template
+provides evidence to inspect.
+
+```sh
+python3 review_archive_frames.py --workdir "$workdir" review --pass primary
+python3 review_archive_frames.py --workdir "$workdir" review sky_structure --with-context
 python3 review_archive_frames.py --workdir "$workdir" undo
 python3 review_archive_frames.py --workdir "$workdir" relabel "$frame" good
 ```
 
-Omit the review reason to open all pending REVIEW frames. Relabeling or undo
-that moves a FITS out of or into the archive requires write access to the
-archive upload directory. To apply staged decisions, run
-`python3 review_archive_frames.py --workdir "$workdir" apply-labels --execute`
-as the archive owner. Eligible good frames return to their original upload
-directories and the visual decisions stay in `frame_quality/labels.txt`.
+Run the classifier with `--execute` again after the primary review. It applies
+the labels and sends an unlabelled automatic KEEP for another look when a
+primary-reviewed mate is bad, or when both nearest independent primary-reviewed
+uploads have only bad labels. Nearby evidence must share the target's camera
+and observing night, lie within 20 minutes and point within 30°. Each target
+gets its own visual decision.
 
-`./archive_frame_quality.sh --workdir "$workdir" --geometry-only` previews
-the same cuts against already archived visual good selections and any staged
-good frames using cached measurements. Add `--execute` as the archive owner
-to move the affected FITS into `frame_quality/rejected/` and record a
-`geometry_moves_*.tsv` manifest.
+```sh
+python3 review_archive_frames.py --workdir "$workdir" review --pass followup
+```
+
+Apply these final clicks as the archive owner with another classifier run.
+Use `review_archive_frames.py --workdir "$workdir" apply-labels --execute`
+for just the staged labels, or `archive_frame_quality.sh --workdir "$workdir"
+--geometry-only` to preview just the geometry cuts on visually good frames.
+
+For a blind check, use a sample directory writable by the observer. The sample
+tool can read the owner's completed verdict report and create a batch on another
+drive. The classifier's `--make-label-sample` remembers the IDs it draws.
+Pass other earlier batches with `--prior-sample` to exclude their frame IDs.
+The draw mixes ordinary automatic KEEP controls with several REVIEW reasons.
+It balances camera, observing night, elevation and Galactic latitude and uses
+at most one exposure per upload. A reviewer error leaves the target pending.
+Score the completed sample before explicitly importing any labels.
+
+```sh
+python3 archive_quality_sample.py make --workdir "$workdir" --verdicts "$verdicts" --output "$batch" --count 48
+python3 archive_quality_sample.py review --sample "$batch"
+python3 archive_quality_sample.py undo --sample "$batch"
+python3 archive_quality_sample.py score --sample "$batch"
+```
 
 # Housekeeping: pruning old per-request result directories
 

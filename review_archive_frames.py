@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Review FITS frames and apply the archive's elevation and Moon policy."""
+"""Review archive frames in pgfv and apply the site geometry cuts."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -11,15 +11,20 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from typing import NamedTuple
 
 
 MIN_ELEVATION_DEG = 15.0
 MIN_MOON_SEPARATION_DEG = 30.0
 MAX_MOON_BRIGHTENING_MAG = 0.75
-FRAME_GLOB = "wcs_fd_*.fits"
+MAX_SUN_ALT_DEG = -18.0
+FRAME_GLOB = "wcs_fd_*"
+FRAME_EXTENSIONS = (".fits", ".fit", ".fts", ".fits.fz", ".fit.fz", ".fts.fz")
+FOLLOWUP_REASONS = {"reviewed_bad_mate", "nearby_bad_uploads"}
 
 
 class ArchiveError(Exception):
@@ -33,6 +38,7 @@ class Geometry(NamedTuple):
 
 
 MISSING_GEOMETRY = Geometry("REVIEW", "missing_geometry", "measurements unavailable")
+AWAITING_MEASUREMENT = Geometry("REVIEW", "awaiting_measurement", "stellar measurements required")
 
 
 def geometry(row):
@@ -40,6 +46,7 @@ def geometry(row):
         ("center_alt", -90, 90, MIN_ELEVATION_DEG, "low_elevation", "minimum"),
         ("moon_separation", 0, 180, MIN_MOON_SEPARATION_DEG, "moon_separation", "minimum"),
         ("moon_sky_brightening", 0, math.inf, MAX_MOON_BRIGHTENING_MAG, "moon", "maximum"),
+        ("sun_alt", -90, 90, MAX_SUN_ALT_DEG, "twilight", "maximum"),
     )
     missing = []
     for key, low, high, limit, reason, direction in cuts:
@@ -61,18 +68,58 @@ def filename_component(value):
     return bool(value) and value not in (".", "..") and not re.search(r"[/\s]", value)
 
 
-def read_measurements(quality):
-    measurements = {}
+def measurement_result(row):
+    if not row:
+        return MISSING_GEOMETRY
+    result = geometry(row)
+    if result.verdict == "KEEP" and row.get("status") not in ("OK", "NO_ZEROPOINT_STARS"):
+        return AWAITING_MEASUREMENT
+    return result
+
+
+def measurement_rows(quality):
     path = quality / "measurements.txt"
+    latest = {}
     if path.exists():
         with path.open() as stream:
             for line in stream:
-                row = dict(item.split("=", 1) for item in line.split() if "=" in item)
-                frame = row.get("frame", "")
-                if filename_component(frame) and frame not in measurements:
-                    img_dir = row.get("img_dir", "")
-                    measurements[frame] = (img_dir if filename_component(img_dir) else "", geometry(row))
+                fields = line.split(None, 2)
+                if len(fields) >= 2 and fields[1].startswith("frame="):
+                    name = fields[1][6:]
+                else:
+                    name = next((f[6:] for f in line.split() if f.startswith("frame=")), "")
+                if filename_component(name):
+                    latest[name] = line
+    for line in latest.values():
+        yield dict(item.split("=", 1) for item in line.split() if "=" in item)
+
+
+def read_measurements(quality):
+    measurements = {}
+    for row in measurement_rows(quality):
+        img_dir = row.get("img_dir", "")
+        measurements[row["frame"]] = (img_dir if filename_component(img_dir) else "", measurement_result(row))
     return measurements
+
+
+class MeasurementIndex:
+    """A reviewer can leave pgfv open while the archive owner refreshes the cache."""
+
+    def __init__(self, quality):
+        self.path = quality / "measurements.txt"
+        self.signature = None
+        self.frames = {}
+
+    def get(self, frame):
+        try:
+            stat = self.path.stat()
+            signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        except FileNotFoundError:
+            signature = None
+        if signature != self.signature:
+            self.frames = read_measurements(self.path.parent)
+            self.signature = signature
+        return measured_frame(self.frames, frame)
 
 
 def measured_frame(measurements, frame):
@@ -120,7 +167,11 @@ def archive_lock(quality, inherited_fd=None):
 
 
 def is_frame(path):
-    return path.is_file() and not path.is_symlink()
+    return is_frame_name(path.name) and path.is_file() and not path.is_symlink()
+
+
+def is_frame_name(name):
+    return filename_component(name) and name.startswith("wcs_fd_") and name.endswith(FRAME_EXTENSIONS)
 
 
 def move_frame(source, destination):
@@ -145,6 +196,91 @@ def sorted_frames(quality, label):
     return sorted(path for path in quality_paths(quality, f"*/{label}/{FRAME_GLOB}") if is_frame(path))
 
 
+def effective_labels(quality):
+    labels = read_labels(quality)
+    staged = {}
+    for label in ("good", "bad"):
+        for path in sorted_frames(quality, label):
+            if path.name in staged:
+                raise ArchiveError(f"Multiple visually sorted copies of {path.name}")
+            staged[path.name] = label
+    labels.update(staged)
+    return labels
+
+
+def import_labels(quality, directory):
+    if (directory / "key.tsv").is_file():
+        command = [sys.executable, Path(__file__).with_name("archive_quality_sample.py"),
+                   "labels", "--sample", directory]
+        output = subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout
+        decisions = [line.split("\t") for line in output.splitlines()]
+    else:
+        if not any((directory / label).is_dir() for label in ("good", "bad")):
+            raise ArchiveError(f"No sample or visual label folders in {directory}")
+        decisions = [(path.name, label) for label in ("good", "bad")
+                     for path in sorted((directory / label).glob(FRAME_GLOB))
+                     if is_frame_name(path.name) and path.is_file()]
+    if len({row[0] for row in decisions}) != len(decisions):
+        raise ArchiveError(f"Duplicate sample labels in {directory}")
+    labels = read_labels(quality)
+    source = str(directory.resolve())
+    latest = {}
+    provenance = quality / "label_sources.tsv"
+    if provenance.exists():
+        with provenance.open(newline="") as stream:
+            for row in csv.reader(stream, delimiter="\t"):
+                if len(row) == 5 and row[4] == source:
+                    latest[row[1]] = row[3]
+    with (quality / "labels.txt").open("a") as ledger, provenance.open("a", newline="") as sources:
+        history = csv.writer(sources, delimiter="\t", lineterminator="\n")
+        for frame, label in decisions:
+            if label not in ("good", "bad") or not is_frame_name(frame):
+                raise ArchiveError(f"Invalid sample decision for {frame}")
+            if latest.get(frame) != label:
+                history.writerow((timestamp(), frame, labels.get(frame, "none"), label, source))
+                record_label(ledger, labels, frame, label)
+    print(f"Read {len(decisions)} sample decisions from {directory}")
+
+
+def merge_pending(quality):
+    """Publish complete measurements together. A retried FITS replaces its old row."""
+    pending = sorted((quality / "pending").glob("*.afq"))
+    if not pending:
+        return
+    replacements = {}
+    for path in pending:
+        line = path.read_text()
+        row = dict(field.split("=", 1) for field in line.split() if "=" in field)
+        name = path.name[:-4]
+        if (line.count("\n") != 1 or not line.endswith("\n") or row.get("frame") != name
+                or not is_frame_name(name) or not filename_component(row.get("img_dir", ""))
+                or row.get("status") not in ("OK", "NO_ZEROPOINT_STARS", "GEOMETRY_ONLY")
+                or not row.get("camera")):
+            raise ArchiveError(f"Incomplete pending measurement in {path}")
+        replacements[name] = line
+    path = quality / "measurements.txt"
+    with tempfile.NamedTemporaryFile(mode="w", dir=quality, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            with path.open() as previous:
+                for line in previous:
+                    # The cache starts with img_dir= and frame=, including its legacy format.
+                    fields = line.split(None, 2)
+                    if len(fields) < 2 or fields[1].removeprefix("frame=") not in replacements:
+                        stream.write(line)
+            stream.writelines(replacements.values())
+            stream.flush()
+            os.fsync(stream.fileno())
+            shutil.copystat(path, temporary)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    for item in pending:
+        item.unlink()
+        for suffix in (".afq.err", ".afq.tmp"):
+            item.with_suffix(suffix).unlink(missing_ok=True)
+
+
 def quarantine_path(quality, frame, result):
     bucket = "rejected" if result.verdict == "REJECT" else "review"
     return quality / bucket / result.reason / frame
@@ -157,18 +293,17 @@ def apply_labels(archive, quality, execute):
     with (quality / "labels.txt").open("a", buffering=1) as stream:
         for source in sorted_frames(quality, "good"):
             img_dir, result = measured_frame(measurements, source.name)
-            if result.verdict == "KEEP" and not img_dir:
-                result = MISSING_GEOMETRY
+            if not img_dir:
+                raise ArchiveError(f"Original upload unknown for {source}. Visual decision remains staged.")
             destination = (
                 archive / img_dir / source.name if result.verdict == "KEEP"
                 else quarantine_path(quality, source.name, result)
             )
             if execute:
                 if os.path.lexists(destination):
-                    print(f"WARNING: {destination} exists already. Left {source} in staging.", file=sys.stderr)
-                    continue
-                move_frame(source, destination)
+                    raise ArchiveError(f"Destination already exists: {destination}. Left {source} in staging.")
                 record_label(stream, labels, source.name, "good")
+                move_frame(source, destination)
                 count[result.verdict] += 1
             else:
                 print(f"would move (sorted as good): {source} -> {destination}")
@@ -223,8 +358,8 @@ def apply_geometry(archive, quality, execute):
 
 
 def frame_location(archive, quality, frame):
-    if not filename_component(frame) or not frame.startswith("wcs_fd_") or not frame.endswith(".fits"):
-        raise ArchiveError("Pass the exact wcs_fd_*.fits basename")
+    if not is_frame_name(frame):
+        raise ArchiveError("Pass the exact wcs_fd_ FITS basename")
     # Filter literal basenames so a filename can never change the glob being searched.
     paths = list(archive.glob(f"*/{FRAME_GLOB}"))
     paths.extend(quality_paths(quality, f"*/{FRAME_GLOB}"))
@@ -236,9 +371,11 @@ def frame_location(archive, quality, frame):
     return matches[0]
 
 
-def stage_destination(archive, quality, source, label):
+def stage_destination(archive, quality, source, label, index=None):
+    if source.parent.parent == quality / "review" and source.parent.name.startswith("img_"):
+        raise ArchiveError("This upload is awaiting its first quality verdict")
     if label == "good":
-        img_dir, result = measured_frame(read_measurements(quality), source.name)
+        img_dir, result = (index or MeasurementIndex(quality)).get(source.name)
         if result.verdict == "KEEP" and not img_dir:
             result = MISSING_GEOMETRY
         if result.verdict != "KEEP":
@@ -328,14 +465,53 @@ def undo_decision(archive, quality, frame):
     change_decision(quality, "undo", current, original, previous)
 
 
-def review(archive, quality, viewer, reason):
+def review_context(archive, quality):
+    reports = sorted(quality.glob("verdicts_*.tsv"))
+    if not reports:
+        return {}, {}
+    details = {}
+    with reports[-1].open(newline="") as stream:
+        for row in csv.reader(stream, delimiter="\t"):
+            if len(row) >= 7:
+                details[row[0]] = dict(item.split("=", 1) for item in row[6].split() if "=" in item)
+    paths = {p.name: p for p in archive.glob(f"*/{FRAME_GLOB}") if is_frame(p)}
+    for pattern in (f"*/{FRAME_GLOB}", f"*/good/{FRAME_GLOB}", f"*/bad/{FRAME_GLOB}"):
+        paths.update((p.name, p) for p in quality_paths(quality, pattern) if is_frame(p))
+    return details, paths
+
+
+def review(archive, quality, viewer, reason, with_context=False, review_pass="all"):
     if reason and not re.fullmatch(r"[a-z_]+", reason):
         raise ArchiveError("Pass a review folder name such as sky_structure")
     pending = quality / "review"
-    images = sorted(p for p in pending.glob(f"{reason or '*'}/{FRAME_GLOB}") if is_frame(p))
+    images = []
+    for path in pending.glob(f"{reason or '*'}/{FRAME_GLOB}"):
+        bucket = path.parent.name
+        if bucket.startswith("img_") or bucket in ("missing_geometry", "awaiting_measurement"):
+            continue
+        if review_pass == "primary" and bucket in FOLLOWUP_REASONS:
+            continue
+        if review_pass == "followup" and bucket not in FOLLOWUP_REASONS:
+            continue
+        if is_frame(path):
+            images.append(path)
+    images.sort(key=lambda p: (p.parent.name in FOLLOWUP_REASONS, p))
+    index = MeasurementIndex(quality)
+    details, paths = review_context(archive, quality) if with_context else ({}, {})
     print(f"{len(images)} pending frames. In pgfv, X marks good and Q marks bad. Ctrl+C stops.", flush=True)
     for image in images:
+        if not is_frame(image):
+            continue
         before = image.stat()
+        context = details.get(image.name, {})
+        for key in ("clear_reference", "review_evidence"):
+            for name in context.get(key, "").split(","):
+                reference = paths.get(name)
+                if reference and is_frame(reference):
+                    print(f"Comparison ({key}) {name}. X or Q closes it.", flush=True)
+                    status = subprocess.run([viewer, "--", reference]).returncode
+                    if status not in (0, 150):
+                        raise ArchiveError(f"Comparison viewer exited with code {status}")
         print(f"Viewing {image.relative_to(pending)}", flush=True)
         status = subprocess.run([viewer, "--", image]).returncode
         if status not in (0, 150):
@@ -344,41 +520,66 @@ def review(archive, quality, viewer, reason):
         with archive_lock(quality):
             if not is_frame(image) or not os.path.samestat(before, image.stat()):
                 raise ArchiveError(f"Frame changed while pgfv was open: {image}")
-            destination = stage_destination(archive, quality, image, label)
+            destination = stage_destination(archive, quality, image, label, index)
             change_decision(quality, "review", image, destination, label)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sun-limit", action="version", version=str(MAX_SUN_ALT_DEG), help=argparse.SUPPRESS)
     parser.add_argument("--workdir", type=Path, required=True)
     commands = parser.add_subparsers(dest="command", required=True)
     view = commands.add_parser("review", help="open pending REVIEW frames in pgfv")
     view.add_argument("reason", nargs="?")
     view.add_argument("--viewer", default=str(Path.home() / "vast_test/vast/pgfv"))
+    view.add_argument("--with-context", action="store_true", help="open available comparison frames before the target")
+    view.add_argument("--pass", dest="review_pass", choices=("all", "primary", "followup"), default="all")
     commands.add_parser("undo", help="undo the most recent review decision").add_argument("frame", nargs="?")
     relabel = commands.add_parser("relabel", help="change a frame's visual label by exact FITS basename")
     relabel.add_argument("frame")
     relabel.add_argument("label", choices=("good", "bad"))
     for command, help_text in (
         ("apply-labels", "record staged decisions and return eligible good frames"),
-        ("geometry", "recheck the elevation and Moon policy on visually good frames"),
+        ("geometry", "recheck the elevation, Sun and Moon cuts on visually good frames"),
     ):
         operation = commands.add_parser(command, help=help_text)
         operation.add_argument("--execute", action="store_true")
     commands.choices["apply-labels"].add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
-    commands.add_parser("geometry-index")
+    commands.add_parser("geometry-index").add_argument("--measurements-output", type=Path)
+    commands.add_parser("verify-measurements").add_argument("attempted", type=Path)
+    commands.add_parser("effective-labels")
+    commands.add_parser("merge-pending").add_argument("--lock-fd", type=int, required=True)
+    importer = commands.add_parser("import-labels")
+    importer.add_argument("directory", type=Path)
+    importer.add_argument("--lock-fd", type=int, required=True)
     args = parser.parse_args()
     workdir = args.workdir.resolve()
     archive = workdir / "good_wcs_fd_images"
     quality = workdir / "frame_quality"
-    if not archive.is_dir() or not quality.is_dir():
-        raise ArchiveError(f"Expected good_wcs_fd_images and frame_quality under {workdir}")
+    if not quality.is_dir():
+        raise ArchiveError(f"Expected frame_quality under {workdir}")
 
     if args.command == "geometry-index":
-        for frame, (_, result) in read_measurements(quality).items():
-            print(frame, *result, sep="\t")
+        with args.measurements_output.open("w") if args.measurements_output else nullcontext() as output:
+            for row in measurement_rows(quality):
+                print(row["frame"], *measurement_result(row), sep="\t")
+                if output is not None:
+                    print(" ".join(f"{key}={value}" for key, value in row.items()), file=output)
+    elif args.command == "verify-measurements":
+        measurements = read_measurements(quality)
+        incomplete = []
+        with args.attempted.open() as paths:
+            for path in paths:
+                name = Path(path.rstrip("\n")).name
+                if measured_frame(measurements, name)[1].verdict == "REVIEW":
+                    incomplete.append(name)
+        if incomplete:
+            raise ArchiveError(f"{len(incomplete)} incomplete measurements will be retried. First: {incomplete[0]}")
     elif args.command == "review":
-        review(archive, quality, args.viewer, args.reason)
+        review(archive, quality, args.viewer, args.reason, args.with_context, args.review_pass)
+    elif args.command == "effective-labels":
+        for name, label in effective_labels(quality).items():
+            print(name, label, sep="\t")
     else:
         preview = args.command == "geometry" and not args.execute
         with nullcontext() if preview else archive_lock(quality, getattr(args, "lock_fd", None)):
@@ -390,6 +591,10 @@ def main():
                 change_decision(quality, "relabel", source, destination, args.label)
             elif args.command == "apply-labels":
                 apply_labels(archive, quality, args.execute)
+            elif args.command == "merge-pending":
+                merge_pending(quality)
+            elif args.command == "import-labels":
+                import_labels(quality, args.directory)
             else:
                 apply_geometry(archive, quality, args.execute)
 

@@ -4,6 +4,7 @@ nmw_results_download_lib.py). The CGI runs for real; only VaST's fitscopy is
 a stand-in (a section copy that shifts CRPIX, like cfitsio)."""
 import io
 import os
+from pathlib import Path
 import re
 import struct
 import sys
@@ -577,6 +578,28 @@ def test_download_tracks_frames_between_linked_archives(run, tmp_path, capsys):
     found = rdl.resolve_frames(former_manifest, {'workdir': str(run.uploads),
                                                 'quarantine_dir': str(run.quarantine)})
     assert found[0][1:] == (str(returned), '')
+
+
+def test_download_resolves_staged_frame_for_its_original_upload(run, tmp_path):
+    frame = run.frames[0]
+    original = Path(frame['path'])
+    target = tmp_path / 'quality_disk'
+    target.mkdir()
+    quality = run.uploads / 'frame_quality'
+    quality.symlink_to(target, target_is_directory=True)
+    staged = quality / 'review' / run.img / original.name
+    staged.parent.mkdir(parents=True)
+    unrelated = quality / 'review' / 'img_2026-01-01_other_upload' / original.name
+    unrelated.parent.mkdir()
+    unrelated.write_bytes(b'unrelated')
+    original.rename(staged)
+
+    assert rdl.locate_frame(frame, rdl.TOOL_RECENT, str(run.uploads), '', '') == str(staged)
+    assert rdl.current_fits_url(str(staged), rdl.TOOL_RECENT, str(run.uploads), PREFIX, '', '') == (
+        f'{PREFIX}/frame_quality/review/{run.img}/{original.name}'
+    )
+    staged.rename(tmp_path / original.name)
+    assert rdl.locate_frame(frame, rdl.TOOL_RECENT, str(run.uploads), '', '') is None
 
 
 def test_missing_fitscopy_is_a_configuration_error(run, capsys):

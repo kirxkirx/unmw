@@ -38,9 +38,9 @@ else is made when somebody clicks a link (forced_phot_download.py):
 Each ZIP is built once, published atomically into the request directory and
 then served by the web server as a static file (resumable downloads, pruned
 together with the directory by archive_phot_prune.sh). Frames are looked up
-where they are at click time: sort_workdir_images.sh moves them into
-good_wcs_fd_images/, archive_frame_quality.sh into frame_quality/, and the
-operator may offload them to IMAGE_QUARANTINE_DIR. Quarantine frames are not
+where they are at click time: sort_workdir_images.sh stages them in
+frame_quality/review/, archive_frame_quality.sh files them by quality, and
+the operator may offload them to IMAGE_QUARANTINE_DIR. Quarantine frames are not
 web-served: they get cutouts but no full-frame link.
 """
 
@@ -437,8 +437,9 @@ def _is_regular_file(path):
         return False
 
 
-def quality_frame_dirs(root, statuses=('', 'good', 'bad'), unreadable=None):
-    """Existing flat frame directories produced by archive_frame_quality.sh."""
+def quality_frame_dirs(root, statuses=('', 'good', 'bad'), unreadable=None,
+                       img_dir=''):
+    """Flat quality and staging directories, scoped to an upload when known."""
     if not root:
         return
     for verdict in QUALITY_VERDICTS:
@@ -454,8 +455,11 @@ def quality_frame_dirs(root, statuses=('', 'good', 'bad'), unreadable=None):
         for reason in reasons:
             if reason.startswith('.'):
                 continue
+            staged_upload = verdict == 'review' and _IMG_DIR_RE.fullmatch(reason)
+            if staged_upload and ('' not in statuses or (img_dir and reason != img_dir)):
+                continue
             reason_dir = os.path.join(verdict_dir, reason)
-            for status in statuses:
+            for status in (('',) if staged_upload else statuses):
                 directory = os.path.join(reason_dir, status) if status else reason_dir
                 if os.path.isdir(directory):
                     yield directory
@@ -508,14 +512,17 @@ def _frame_candidates(frame_path, roots, img_dir):
     """Current and possible archived paths of a recent-images frame."""
     base = os.path.basename(frame_path)
     img_dir = img_dir or os.path.basename(os.path.dirname(frame_path))
+    if not _IMG_DIR_RE.fullmatch(img_dir):
+        img_dir = ''
     yield os.path.normpath(frame_path)
-    if _IMG_DIR_RE.fullmatch(img_dir):
+    if img_dir:
         for root in roots:
             yield os.path.join(root, img_dir, base)
             for subdir in SORTED_SUBDIRS:
                 yield os.path.join(root, subdir, img_dir, base)
+            yield os.path.join(root, FRAME_QUALITY_SUBDIR, 'review', img_dir, base)
     for root in roots:
-        for directory in quality_frame_dirs(root):
+        for directory in quality_frame_dirs(root, img_dir=img_dir):
             yield os.path.join(directory, base)
 
 

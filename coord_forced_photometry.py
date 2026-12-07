@@ -4,8 +4,8 @@ CGI: forced-photometry lightcurve at a sky position over a recent time window.
 
 The user enters one sky position. The page finds recent plate-solved
 (wcs_ prefix) frames in the work directory and optional quarantine tree.
-Both trees can hold img_* uploads, good_wcs_fd_images/ from
-sort_workdir_images.sh and manually approved frames in frame_quality/.
+Both trees can hold img_* uploads, the good_wcs_fd_images/ archive and
+manually approved frames in frame_quality/.
 The page runs the C forced-photometry implementation on the selected fields
 (util/forced_photometry.sh with FORCED_PHOTOMETRY_ONLY_C=yes), and presents the
 results -- newest first -- as an HTML table (with a full-frame preview and a

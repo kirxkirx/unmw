@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
 #
-# archive_frame_quality.sh - judge the archived frames that sort_workdir_images.sh placed in
-# <workdir>/good_wcs_fd_images/img_<S>/ and move the poor ones out of the archive:
+# archive_frame_quality.sh - judge staged uploads and reconcile the existing approved archive.
 #
-#   KEEP    clearly good: the frame stays where it is
+#   KEEP    approved for good_wcs_fd_images/img_<S>/
 #   REVIEW  borderline:   moved to <workdir>/frame_quality/review/<reason>/
 #   REJECT  clearly poor: moved to <workdir>/frame_quality/rejected/<reason>/
 #
 # The review and rejected folders hold frames directly plus good/ and bad/.
 # Use review_archive_frames.py for one-key review in pgfv, undo and relabeling.
 # On --execute, a frame sorted into good/ returns to its original upload directory if it
-# passes the elevation and Moon cuts. A frame in bad/ stays available for manual cleanup.
+# passes the elevation, Sun and Moon cuts. A frame in bad/ stays available for manual cleanup.
 #
-# Every frame is measured once by VaST's util/archive_frame_quality (one SExtractor pass, the
-# local Tycho-2 catalog, the Sun and Moon positions): the line of results goes to
+# Geometry failures need only WCS, ephemerides and a sky background sample. Eligible frames
+# receive a full VaST measurement (SExtractor and Tycho-2). Measurements are cached in
 # frame_quality/measurements.txt. The verdicts are worked out anew in every run from all the
 # measurements, because they compare each frame with the other frames of its camera and field:
 #
@@ -30,8 +29,8 @@
 #               limiting magnitude, against the clear level of the same field (the
 #               BASELINE_PERCENTILE of the field's dark-time frames, cell by cell, so fields
 #               that are never high in the sky are judged by their own best frames):
-#               within KEEP_* -> KEEP, beyond REJECT_* -> REJECT (clouds, shallow), between ->
-#               REVIEW; the two frames of an upload that disagree by more than
+#               localized losses can trigger REJECT. Uniform attenuation or a shallow limiting
+#               magnitude alone triggers REVIEW when outside the KEEP limits; the two frames of an upload that disagree by more than
 #               PAIR_MAX_ZP_DIFFERENCE_MAG: the worse one -> REVIEW (pair_mismatch)
 #  5. a frame that would be kept but is more than FLOOR_BELOW_CAMERA_CLEAR_MAG (1 mag) below
 #               the camera's airmass-corrected clear sky -> REVIEW (the best frames of a field
@@ -52,7 +51,7 @@
 #
 # Forced photometry can use the frames in good/ as soon as they are sorted by eye.
 # Fastplot checks review/ and rejected/ including their good/ and bad/ folders.
-# This script only handles wcs_fd_* frames from good_wcs_fd_images/.
+# A bad primary review can send a mate or a nearby automatic KEEP to a second visual review.
 #
 # DRY RUN BY DEFAULT: frames are measured (that is kept), but nothing is moved without
 # --execute. Run it as the owner of the work directory (sudo -u apache); a lock file keeps two
@@ -61,7 +60,7 @@
 # Usage:
 #   ./archive_frame_quality.sh [options]
 #     --execute               move the frames (default: measure and report only)
-#     --geometry-only         recheck visually good frames against the elevation and Moon cuts
+#     --geometry-only         recheck visually good frames against the elevation, Sun and Moon cuts
 #                             using saved measurements. Add --execute to move the rejects.
 #     --measure-only          measure the new frames and stop (for the first pass over the archive)
 #     --workdir DIR           work directory (default: IMAGE_DATA_ROOT from local_config.sh)
@@ -70,10 +69,9 @@
 #     --jobs N                frames measured in parallel (default 4)
 #     --limit N               measure at most N new frames in this run
 #     --make-label-sample DIR N
-#                             hard-link N frames (a third of each verdict where possible) into DIR,
-#                             with DIR/good and DIR/bad, to be sorted by eye (DIR must be on the
-#                             same file system as the archive)
-#     --read-labels DIR       record the frames sorted into DIR/good and DIR/bad as labels
+#                             prepare N blind KEEP and REVIEW targets. The reviewer runs
+#                             python3 archive_quality_sample.py review --sample DIR
+#     --read-labels DIR       import a completed blind sample or legacy DIR/good and DIR/bad
 #     -h, --help
 #
 # Exit codes: 0 done, 1 usage or configuration error, 2 a measurement or a move failed,
@@ -93,8 +91,8 @@ export LC_ALL
 SCRIPTDIR=$(dirname "$(readlink -f "$0")")
 
 ##### Thresholds #####
-# The elevation and Moon limits are shared with the review helper.
-TWILIGHT_SUN_ALT_DEG=-18
+# Set by the shared geometry policy in review_archive_frames.py.
+TWILIGHT_SUN_ALT_DEG=$(python3 "$SCRIPTDIR/review_archive_frames.py" --sun-limit) || exit 2
 FLOOR_BELOW_CAMERA_CLEAR_MAG=1.0
 # Limit predicted moonlight in the frames used to fit clear-sky baselines.
 BASELINE_MAX_MOON_BRIGHTENING_MAG=0.5
@@ -105,8 +103,7 @@ KEEP_MAX_MEDIAN_DEFICIT_MAG=0.10
 REJECT_MIN_MEDIAN_DEFICIT_MAG=0.75
 KEEP_MAX_PATCH_DEFICIT_MAG=0.20
 REJECT_MIN_PATCH_DEFICIT_MAG=1.0
-# KEEP requires a field baseline. Use the camera baseline to reject large losses.
-REJECT_MIN_CAMERA_DEFICIT_MAG=1.0
+# KEEP requires a field baseline; a global depth loss alone prompts review.
 KEEP_MAX_LIM_DEFICIT_MAG=0.5
 REJECT_MIN_LIM_DEFICIT_MAG=1.0
 KEEP_MIN_CELL_FRACTION=0.75
@@ -176,7 +173,7 @@ done
 if [ -n "$LABEL_SAMPLE_DIR" ]; then
  [[ "$LABEL_SAMPLE_N" =~ ^[0-9]+$ ]] && [ "$LABEL_SAMPLE_N" -ge 3 ] || die "--make-label-sample wants DIR and a number of frames (3 or more)"
 fi
-for cmd in python3 find awk sort flock readlink mv ln xargs od; do
+for cmd in python3 awk sort flock readlink mv xargs; do
  command -v "$cmd" >/dev/null 2>&1 || die "required command '$cmd' is not installed"
 done
 
@@ -223,70 +220,43 @@ QUALITY_DIR="$WORKDIR/frame_quality"
 MEASUREMENTS="$QUALITY_DIR/measurements.txt"
 LABELS="$QUALITY_DIR/labels.txt"
 PENDING_DIR="$QUALITY_DIR/pending"
-[ -d "$GOOD_DIR" ] || die "$GOOD_DIR does not exist - run sort_workdir_images.sh first"
+[ -d "$GOOD_DIR" ] || [ -d "$QUALITY_DIR/review" ] || die "run sort_workdir_images.sh first"
 mkdir -p "$PENDING_DIR" || die "cannot create $PENDING_DIR"
 
 exec 9>>"$QUALITY_DIR/.archive_frame_quality.lock" || die "cannot create the lock file"
 flock -n 9 || die "another archive_frame_quality.sh is running"
 touch "$MEASUREMENTS" "$LABELS" || die "cannot write in $QUALITY_DIR"
 
-RUN_STAMP=$(date '+%Y%m%d_%H%M%S')
+RUN_STAMP=$(date '+%Y%m%d_%H%M%S_%N')
 WORK_TMP=$(mktemp -d "$QUALITY_DIR/.run_${RUN_STAMP}_XXXXXX") || die "cannot create a temporary directory"
 trap 'rm -rf "$WORK_TMP"' EXIT
 
 log "archive_frame_quality.sh $( [ $EXECUTE -eq 1 ] && echo EXECUTE || echo 'DRY RUN (nothing is moved; add --execute)')"
 log "work directory $WORKDIR, VaST $VAST_DIR"
 
-# Move the complete pending measurement lines into the measurements file
-merge_pending() {
- local f
- for f in "$PENDING_DIR"/*.afq; do
-  [ -f "$f" ] || continue
-  if grep -q ' frame=' "$f" && [ "$(tail -c 1 "$f" | od -An -c | tr -d ' ')" = '\n' ]; then
-   cat "$f" >> "$MEASUREMENTS"
-  fi
-  rm -f "$f"
- done
-}
-merge_pending
-
-##### Labels: frames sorted by eye #####
-python3 "$REVIEW_TOOL" --workdir "$WORKDIR" apply-labels --lock-fd 9 "${EXECUTE_ARGS[@]}" || exit 2
-
-add_label() {
- # Arguments: FRAME_NAME good|bad
- printf '%s\t%s\t%s\n' "$1" "$2" "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LABELS"
-}
+# Publish completed measurements from any interrupted run before discovering new work.
+review_tool() { python3 "$REVIEW_TOOL" --workdir "$WORKDIR" "$@"; }
+queue_tool() { python3 "$SCRIPTDIR/archive_quality_queue.py" "$1" --workdir "$WORKDIR" --lock-fd 9 "${@:2}"; }
+review_tool merge-pending --lock-fd 9 || exit 2
 if [ -n "$READ_LABELS_DIR" ]; then
- [ -d "$READ_LABELS_DIR/good" ] || [ -d "$READ_LABELS_DIR/bad" ] || die "$READ_LABELS_DIR has neither good/ nor bad/"
- N_READ=0
- for SORTED in "$READ_LABELS_DIR"/good/*.fits; do
-  [ -f "$SORTED" ] || continue
-  add_label "$(basename "$SORTED")" good
-  N_READ=$((N_READ + 1))
- done
- for SORTED in "$READ_LABELS_DIR"/bad/*.fits; do
-  [ -f "$SORTED" ] || continue
-  add_label "$(basename "$SORTED")" bad
-  N_READ=$((N_READ + 1))
- done
- log "recorded $N_READ labels from $READ_LABELS_DIR"
+ review_tool import-labels "$READ_LABELS_DIR" --lock-fd 9 || exit 2
 fi
+# Use staged visual decisions for the verdict even in preview, before applying any moves.
+review_tool effective-labels > "$WORK_TMP/labels.tsv" || exit 2
 
 ##### Measure the new frames #####
-awk '{ for (i = 1; i <= NF; i++) if (substr($i, 1, 6) == "frame=") print substr($i, 7) }' "$MEASUREMENTS" | sort -u > "$WORK_TMP/measured.txt"
-# Follow the archive directory if it is a symlink to another drive.
-find -H "$GOOD_DIR" -mindepth 2 -maxdepth 2 -type f -name 'wcs_fd_*.fits' | sort > "$WORK_TMP/archive_frames.txt"
-# (getline, not the NR == FNR idiom, which fails when the first file is empty)
-awk -v measured_file="$WORK_TMP/measured.txt" 'BEGIN { while ((getline line < measured_file) > 0) measured[line] = 1 } { n = split($0, p, "/") ; if (!(p[n] in measured)) print }' "$WORK_TMP/archive_frames.txt" > "$WORK_TMP/to_measure.txt"
+queue_tool discover --with-upload > "$WORK_TMP/uploads.tsv" || exit 2
+cut -f1 "$WORK_TMP/uploads.tsv" > "$WORK_TMP/to_measure.txt"
 if [ "$LIMIT" -gt 0 ]; then
  head -n "$LIMIT" "$WORK_TMP/to_measure.txt" > "$WORK_TMP/to_measure_limited.txt"
  mv "$WORK_TMP/to_measure_limited.txt" "$WORK_TMP/to_measure.txt"
 fi
 N_TO_MEASURE=$(wc -l < "$WORK_TMP/to_measure.txt" | tr -d ' ')
-log "$(wc -l < "$WORK_TMP/archive_frames.txt" | tr -d ' ') frames in good_wcs_fd_images/, $N_TO_MEASURE to measure ($JOBS at a time)"
+log "$N_TO_MEASURE new or incomplete frames to measure ($JOBS at a time)"
 
 # Measure one frame; the line goes to PENDING_DIR first, so an interrupted run loses nothing
+# Called from exported xargs workers below.
+# shellcheck disable=SC2329
 measure_one_frame() {
  local frame="$1"
  local img
@@ -298,7 +268,7 @@ measure_one_frame() {
  local dark_sky
  local site_option
  local matched
- img=$(basename "$(dirname "$frame")")
+ img="$2"
  name=$(basename "$frame")
  matched=0
  # the first camera line whose glob matches the upload name
@@ -311,35 +281,55 @@ measure_one_frame() {
    $pattern) matched=1 ; break ;;
   esac
  done < "$CAMERA_TABLE"
- if [ $matched -eq 0 ] || [ -z "$sex_config" ]; then
+ if [ "$matched" -eq 0 ] || [ -z "$sex_config" ]; then
   echo "WARNING: no camera line matches $img in $CAMERA_TABLE - $name not measured" >&2
-  return 0
+  return 1
  fi
- site_option=""
+ site_option=()
  if [ "$site" != "header" ]; then
-  site_option="--site $site"
+  site_option=(--site "$site")
  fi
- # shellcheck disable=SC2086
- if ( cd "$VAST_DIR" && util/archive_frame_quality "$frame" --sex-config "$sex_config" --extinction "$extinction" --dark-sky "$dark_sky" $site_option ) > "$PENDING_DIR/$name.afq.tmp" 2> "$PENDING_DIR/$name.afq.err"; then
-  printf 'img_dir=%s %s\n' "$img" "$(tail -n 1 "$PENDING_DIR/$name.afq.tmp")" > "$PENDING_DIR/$name.afq.new"
-  mv -f "$PENDING_DIR/$name.afq.new" "$PENDING_DIR/$name.afq"
+ if ( cd "$VAST_DIR" && util/archive_frame_quality "$frame" --sex-config "$sex_config" --extinction "$extinction" --dark-sky "$dark_sky" "${site_option[@]}" ) > "$PENDING_DIR/$name.afq.tmp" 2> "$PENDING_DIR/$name.afq.err"; then
+  if ! awk -v f="frame=$name" '$1 == f && $2 ~ /^status=(OK|NO_ZEROPOINT_STARS)$/ && $3 ~ /^camera=./ {ok=1} END {exit !ok}' "$PENDING_DIR/$name.afq.tmp"; then
+   echo "Invalid measurement output for $name" > "$PENDING_DIR/$name.afq.err"
+   return 1
+  fi
+  printf 'img_dir=%s %s\n' "$img" "$(tail -n 1 "$PENDING_DIR/$name.afq.tmp")" > "$PENDING_DIR/$name.afq.new" || return 1
+  mv -f "$PENDING_DIR/$name.afq.new" "$PENDING_DIR/$name.afq" || return 1
   rm -f "$PENDING_DIR/$name.afq.tmp" "$PENDING_DIR/$name.afq.err"
  else
   echo "WARNING: util/archive_frame_quality failed on $frame: $(tail -n 2 "$PENDING_DIR/$name.afq.err" | tr '\n' ' ')" >&2
   rm -f "$PENDING_DIR/$name.afq.tmp"
+  return 1
  fi
  return 0
 }
 export -f measure_one_frame
 export VAST_DIR PENDING_DIR CAMERA_TABLE
+MEASUREMENT_EXIT=0
 if [ "$N_TO_MEASURE" -gt 0 ]; then
- tr '\n' '\0' < "$WORK_TMP/to_measure.txt" | xargs -0 -P "$JOBS" -n 1 bash -c 'measure_one_frame "$1"' _
- merge_pending
- log "measured; $(wc -l < "$MEASUREMENTS" | tr -d ' ') frames in $MEASUREMENTS"
+ GEOMETRY_PYTHON=${AFQ_GEOMETRY_PYTHON:-python3}
+ if [ -z "${AFQ_GEOMETRY_PYTHON:-}" ]; then
+  config_venv=$(read_config_var VIRTUAL_ENV)
+  if [ -n "$config_venv" ] && [ -x "$config_venv/bin/python3" ]; then
+   GEOMETRY_PYTHON="$config_venv/bin/python3"
+  fi
+ fi
+ "$GEOMETRY_PYTHON" "$SCRIPTDIR/archive_geometry_precheck.py" --vast "$VAST_DIR" --cameras "$CAMERA_TABLE" \
+  --input "$WORK_TMP/to_measure.txt" --uploads "$WORK_TMP/uploads.tsv" --pending "$PENDING_DIR" > "$WORK_TMP/stellar.txt" || exit 2
+ # Recover the original upload even after a file has moved to a flat quarantine folder.
+ awk -F'\t' 'FILENAME == ARGV[1] {img[$1]=$2; next} {printf "%s%c%s%c", $0, 0, img[$0], 0}' \
+  "$WORK_TMP/uploads.tsv" "$WORK_TMP/stellar.txt" > "$WORK_TMP/stellar.args"
+ # Each worker expands its positional arguments.
+ # shellcheck disable=SC2016
+ xargs -0 -r -P "$JOBS" -n 2 bash -c 'measure_one_frame "$1" "$2"' _ < "$WORK_TMP/stellar.args" || MEASUREMENT_EXIT=2
+ review_tool merge-pending --lock-fd 9 || exit 2
+ review_tool verify-measurements "$WORK_TMP/to_measure.txt" || MEASUREMENT_EXIT=2
+ log "$(wc -l < "$MEASUREMENTS") cached frames; failed measurements remain pending for retry"
 fi
-if [ $MEASURE_ONLY -eq 1 ]; then
- log "--measure-only: stopping here"
- exit 0
+if [ "$MEASURE_ONLY" -eq 1 ]; then
+ review_tool apply-labels --lock-fd 9 "${EXECUTE_ARGS[@]}" || exit 2
+ exit "$MEASUREMENT_EXIT"
 fi
 
 ##### Judge all measured frames #####
@@ -364,9 +354,9 @@ percentiles() {
 # samples for the extinction fit: the raw cell zero points of the dark-time frames per camera
 # and airmass bin. The last label of a frame counts. (The labels are read with getline: the
 # NR == FNR idiom fails when the first file is empty.)
-python3 "$REVIEW_TOOL" --workdir "$WORKDIR" geometry-index > "$WORK_TMP/geometry.tsv" || exit 2
+review_tool geometry-index --measurements-output "$WORK_TMP/measured.txt" > "$WORK_TMP/geometry.tsv" || exit 2
 awk -v twilight="$TWILIGHT_SUN_ALT_DEG" -v moon="$BASELINE_MAX_MOON_BRIGHTENING_MAG" \
- -v kfit_samples="$WORK_TMP/kfit_samples.tsv" -v labels_file="$LABELS" -v geometry_file="$WORK_TMP/geometry.tsv" '
+ -v kfit_samples="$WORK_TMP/kfit_samples.tsv" -v labels_file="$WORK_TMP/labels.tsv" -v geometry_file="$WORK_TMP/geometry.tsv" '
 BEGIN {
  FS = "\n" ; OFS = "\t" ; twilight += 0 ; moon += 0
  while ((getline line < labels_file) > 0) { split(line, l, "\t") ; label[l[1]] = l[2] }
@@ -382,8 +372,6 @@ BEGIN {
  n = split($0, w, " ")
  for (i = 1; i <= n; i++) { p = index(w[i], "=") ; if (p > 1) v[substr(w[i], 1, p - 1)] = substr(w[i], p + 1) }
  frame = v["frame"]
- if (frame == "" || frame in seen) next
- seen[frame] = 1
  camera = v["camera"]
  # the field: the frame name without the wcs_ and fd_ prefixes, up to the date
  name = frame ; sub(/^wcs_/, "", name) ; sub(/^fd_/, "", name)
@@ -424,7 +412,7 @@ BEGIN {
   side = (ha < 180 ? "rising" : "setting")
  }
  print frame, v["img_dir"], camera, field, v["status"], v["sun_alt"], v["moon_sky_brightening"], v["lim_mag"], v["fwhm"], v["elongation"], v["sky_rate"], v["center_alt"], v["header_centalt"], lab, v["center_airmass"], raw, v["cell_airmass"], v["cell_found"], dark, ok, k_tool, v["cells"], v["cell_sky"], side, night, geom_verdict[frame], geom_reason[frame], geom_details[frame]
-}' "$MEASUREMENTS" > "$WORK_TMP/frames_raw.tsv" || die "could not parse frame measurements"
+}' "$WORK_TMP/measured.txt" > "$WORK_TMP/frames_raw.tsv" || die "could not parse frame measurements"
 
 # The extinction coefficient of every camera: a straight line through the clear-sky upper
 # envelope (the BASELINE_PERCENTILE of the raw cell zero points) of the airmass bins
@@ -497,7 +485,7 @@ BEGIN {
   if (lim != "NA") print "LIM\t" camera "|" field "\t" lim > samples
  }
  # the sky of dark, twilight and moonlit frames for the built-in check
- if ($11 != "") {
+ if ($11 ~ /^[0-9]+([.][0-9]+)?$/ && $6 != "" && $6 != "NA" && $7 != "" && $7 != "NA") {
   if (sun > twilight) print "SKY\t" camera "|twilight\t" $11 > samples
   else if (dm > moon) print "SKY\t" camera "|moon\t" $11 > samples
   else if (dm < 0.05) print "SKY\t" camera "|dark\t" $11 > samples
@@ -514,7 +502,6 @@ percentiles < "$WORK_TMP/samples.tsv" > "$WORK_TMP/baselines.tsv"
 awk -F'\t' -v twilight="$TWILIGHT_SUN_ALT_DEG" \
  -v floor_mag="$FLOOR_BELOW_CAMERA_CLEAR_MAG" -v keep_median="$KEEP_MAX_MEDIAN_DEFICIT_MAG" -v reject_median="$REJECT_MIN_MEDIAN_DEFICIT_MAG" \
  -v keep_patch="$KEEP_MAX_PATCH_DEFICIT_MAG" -v reject_patch="$REJECT_MIN_PATCH_DEFICIT_MAG" \
- -v reject_cam="$REJECT_MIN_CAMERA_DEFICIT_MAG" \
  -v keep_lim="$KEEP_MAX_LIM_DEFICIT_MAG" -v reject_lim="$REJECT_MIN_LIM_DEFICIT_MAG" -v keep_found="$KEEP_MAX_FOUND_DEFICIT" \
  -v reject_found="$REJECT_MIN_FOUND_DEFICIT" -v pair_max="$PAIR_MAX_ZP_DIFFERENCE_MAG" -v fwhm_factor="$FOCUS_MAX_FWHM_FACTOR" \
  -v keep_cell_fraction="$KEEP_MIN_CELL_FRACTION" \
@@ -568,25 +555,31 @@ function sky_pattern(layout, values, pattern,   size, sky, nx, ny, n, i, k, term
 }
 # Subtract strong sky structure if it recurs in the same camera/field and meridian side.
 # The reference is the cellwise median, with one photometric frame per other dark night.
-function subtract_sky_reference(i, pattern, n,   group, j, ref, count, candidates, cell, values, typical) {
+function subtract_sky_reference(i, pattern, n, visual,   group, j, ref, count, candidates, cell, values, typical, nearest, nearest_delta, delta) {
  group = f_sky_group[i]
- for (j = 1; j <= n_sky_refs[group]; j++) {
-  ref = sky_refs[group, j]
-  if (f_night[ref] != f_night[i]) candidates[++count] = ref
+ for (j = 1; j <= n_sky_refs[visual, group]; j++) {
+  ref = sky_refs[visual, group, j]
+  if (f_night[ref] == f_night[i]) continue
+  candidates[++count] = ref
+  delta = (f_night[ref] - f_night[i]) ^ 2
+  if (!nearest || delta < nearest_delta || (delta == nearest_delta && f_frame[ref] < f_frame[nearest])) {
+   nearest = ref ; nearest_delta = delta
+  }
  }
  if (count < min_sky_nights) return 0
+ if (visual) f_visual_ref[i] = f_frame[nearest]
  for (cell = 1; cell <= n; cell++) {
   for (j = 1; j <= count; j++) values[j] = f_sky[candidates[j], cell]
   sort_values(values, count)
   typical[cell] = quantile(values, count, 0.5)
  }
- if (sky_span(typical, n) <= keep_sky) return 0
+ if (!visual && sky_span(typical, n) <= keep_sky) return 0
  for (cell = 1; cell <= n; cell++) pattern[cell] -= typical[cell]
  return count
 }
 BEGIN {
  twilight += 0 ; floor_mag += 0 ; keep_median += 0 ; reject_median += 0 ; keep_patch += 0 ; reject_patch += 0
- reject_cam += 0 ; keep_lim += 0 ; reject_lim += 0
+ keep_lim += 0 ; reject_lim += 0
  keep_found += 0 ; reject_found += 0 ; pair_max += 0 ; fwhm_factor += 0 ; trailed += 0 ; min_field += 0
  keep_cell_fraction += 0 ; keep_sky += 0 ; min_sky_nights += 0
  while ((getline line < baselines_file) > 0) {
@@ -605,7 +598,7 @@ BEGIN {
  n_field = ("NFIELD|" camera "|" field in n_base) ? n_base["NFIELD|" camera "|" field] + 0 : 0
  # the largest loss of Tycho-2 stars in a cell against the usual fraction of that cell (1 for a
  # field with few frames)
- max_found_deficit = 0 ; n_found = 0
+ max_found_deficit = 0 ; local_found = 0 ; n_found = 0 ; split("", found_deficits)
  nfc = split(found, ff, ",")
  for (i = 1; i <= nfc; i++) {
   if (ff[i] == "NA" || ff[i] == "") continue
@@ -614,15 +607,16 @@ BEGIN {
   usual = 1.0
   if ((key in pct_base) && n_base[key] + 0 >= min_field) usual = pct_base[key] + 0
   d = usual - ff[i]
+  found_deficits[n_found] = d
   if (d > max_found_deficit) max_found_deficit = d
  }
- if (lab == "bad") { verdict = "REJECT" ; reason = "sorted_as_bad" }
- else if ($24 == "REJECT") { verdict = "REJECT" ; reason = $25 ; details = $26 }
- else if (sun > twilight && lab != "good") { verdict = "REJECT" ; reason = "twilight" ; details = "sun_alt=" sun }
- else if ($24 == "KEEP" && lab == "good") { verdict = "KEEP" ; reason = "sorted_as_good" }
+ if (n_found >= 3) {
+  sort_values(found_deficits, n_found)
+  local_found = max_found_deficit - quantile(found_deficits, n_found, 0.5)
+ }
+ if ($24 != "KEEP") { verdict = $24 ; reason = $25 ; details = $26 }
  else if (status != "OK" || zp == "NA") { verdict = "REJECT" ; reason = "no_stars" }
- else if ($24 != "KEEP") { verdict = "REVIEW" ; reason = "missing_geometry" ; details = $26 }
- else if (max_found_deficit >= reject_found) { verdict = "REJECT" ; reason = "obstructed" ; details = "max_found_deficit=" sprintf("%.3f", max_found_deficit) }
+ else if (max_found_deficit >= reject_found && local_found > keep_found) { verdict = "REJECT" ; reason = "obstructed" ; details = "max_found_deficit=" sprintf("%.3f", max_found_deficit) " local_found_deficit=" sprintf("%.3f", local_found) }
  else if (fwhm != "NA" && cam_fwhm != "NA" && fwhm + 0 > fwhm_factor * cam_fwhm) { verdict = "REJECT" ; reason = "focus" ; details = "fwhm=" fwhm " camera_median=" cam_fwhm }
  else if (elong != "NA" && elong + 0 > trailed) { verdict = "REJECT" ; reason = "trailed" ; details = "elongation=" elong }
  else {
@@ -652,15 +646,17 @@ BEGIN {
    else {
     d = cam_clear - zp
     details = "below_camera_clear=" sprintf("%.3f", d) " field_frames=" n_field found_text
-    if (d >= reject_cam) { verdict = "REJECT" ; reason = "clouds" }
-    else { verdict = "REVIEW" ; reason = "few_field_frames" }
+    verdict = "REVIEW" ; reason = "few_field_frames"
    }
   } else {
    lim_text = "NA"
    if (lim_deficit != -99) lim_text = sprintf("%.3f", lim_deficit)
-   details = "median_cell_deficit=" sprintf("%.3f", median_deficit) " patch_deficit=" sprintf("%.3f", patch_deficit) " lim_deficit=" lim_text found_text
-   if (median_deficit >= reject_median || patch_deficit >= reject_patch) { verdict = "REJECT" ; reason = "clouds" }
-   else if (lim_deficit >= reject_lim) { verdict = "REJECT" ; reason = "shallow" }
+   patch_excess = patch_deficit - median_deficit
+   details = "median_cell_deficit=" sprintf("%.3f", median_deficit) " patch_deficit=" sprintf("%.3f", patch_deficit) " relative_patch_mag=" sprintf("%.3f", patch_excess) " lim_deficit=" lim_text found_text
+   # Uniform dust or a global loss of depth alone is ambiguous. Require localized
+   # stellar losses as well before assigning an automatic photometric rejection.
+   if ((median_deficit >= reject_median || patch_deficit >= reject_patch || lim_deficit >= reject_lim) &&
+       (patch_excess > keep_patch || local_found > keep_found)) { verdict = "REJECT" ; reason = "clouds" }
    else if (median_deficit <= keep_median && patch_deficit <= keep_patch && lim_deficit <= keep_lim && max_found_deficit <= keep_found) { verdict = "KEEP" ; reason = "clear" }
    else { verdict = "REVIEW" ; reason = "transparency" }
   }
@@ -668,38 +664,46 @@ BEGIN {
   if (verdict == "KEEP" && cam_clear != "NA" && cam_clear - zp > floor_mag) { verdict = "REVIEW" ; reason = "below_camera_clear_sky" ; details = details " below_camera_clear=" sprintf("%.3f", cam_clear - zp) }
  }
  nf++
- if (verdict == "KEEP") {
+ if ($24 == "KEEP" && status == "OK" && (verdict == "KEEP" || verdict == "REVIEW" || lab == "good")) {
   n_sky = sky_pattern($19, $20, pattern)
   airmass = $23 + 0
   complete = (n_sky > 0 && n_sky == nc && n_sky == nfc && n_cmp >= keep_cell_fraction * n_sky && n_found >= keep_cell_fraction * n_sky && lim_deficit != -99 && airmass >= 1)
-  if (!complete && lab != "good") {
+  if (verdict == "KEEP" && !complete) {
    verdict = "REVIEW" ; reason = "incomplete_measurements"
    details = details " sky_cells=" n_sky " compared_cells=" n_cmp " found_cells=" n_found " airmass=" $23
-  } else if (n_sky > 0) {
+  }
+  if (n_sky > 0) {
    group = camera "|" field "|" $19 "|" $21
    f_sky_group[nf] = group ; f_night[nf] = $22 ; f_n_sky[nf] = n_sky ; f_airmass[nf] = airmass
    for (i = 1; i <= n_sky; i++) f_sky[nf, i] = pattern[i]
-   if ($21 != "NA" && $22 != "NA" && sun <= twilight && dm <= 0.05 && zp != "NA") {
+   if ($21 != "NA" && $22 != "NA" && sun <= twilight && dm <= 0.05 && zp != "NA" && lab != "bad") {
     ref_key = group SUBSEP $22
-    if (!(ref_key in best_ref) || zp + 0 > f_zp[best_ref[ref_key]] + 0) best_ref[ref_key] = nf
+    if (verdict == "KEEP") {
+     if (!(ref_key in best_ref) || zp + 0 > f_zp[best_ref[ref_key]] + 0) best_ref[ref_key] = nf
+    }
+    if (lab == "good" && (!(ref_key in visual_ref) || zp + 0 > f_zp[visual_ref[ref_key]] + 0)) visual_ref[ref_key] = nf
    }
   }
  }
- f_geometry[nf] = $24
- f_frame[nf] = frame ; f_img[nf] = img ; f_verdict[nf] = verdict ; f_reason[nf] = reason ; f_camera[nf] = camera ; f_field[nf] = field ; f_details[nf] = details ; f_zp[nf] = zp ; f_lab[nf] = lab
+ if ($24 == "KEEP" && zp != "NA" && (!(img in best_pair_zp) || zp + 0 > best_pair_zp[img])) best_pair_zp[img] = zp + 0
+ f_frame[nf] = frame ; f_img[nf] = img ; f_verdict[nf] = verdict ; f_reason[nf] = reason ; f_camera[nf] = camera ; f_field[nf] = field ; f_details[nf] = details ; f_zp[nf] = zp
 }
 END {
  for (key in best_ref) {
   split(key, parts, SUBSEP) ; group = parts[1]
-  sky_refs[group, ++n_sky_refs[group]] = best_ref[key]
+  sky_refs[0, group, ++n_sky_refs[0, group]] = best_ref[key]
+ }
+ for (key in visual_ref) {
+  split(key, parts, SUBSEP) ; group = parts[1]
+  sky_refs[1, group, ++n_sky_refs[1, group]] = visual_ref[key]
  }
  for (i = 1; i <= nf; i++) {
-  if (f_verdict[i] != "KEEP" || f_lab[i] == "good") continue
+  if (f_verdict[i] != "KEEP") continue
   n = f_n_sky[i]
   for (j = 1; j <= n; j++) pattern[j] = f_sky[i, j]
   raw_span = sky_span(pattern, n) ; excess = raw_span ; refs_used = 0
   if (raw_span > keep_sky) {
-   refs_used = subtract_sky_reference(i, pattern, n)
+   refs_used = subtract_sky_reference(i, pattern, n, 0)
    if (refs_used) excess = sky_span(pattern, n)
   }
   f_details[i] = f_details[i] " sky_residual_pct=" sprintf("%.3f", raw_span) " sky_excess_pct=" sprintf("%.3f", excess) " sky_reference_nights=" refs_used " airmass=" f_airmass[i]
@@ -707,16 +711,24 @@ END {
  }
  # the two (or more) frames of an upload: the worse one goes to review when they disagree
  for (i = 1; i <= nf; i++) {
-  if (f_verdict[i] != "KEEP" || f_zp[i] == "NA" || f_lab[i] == "good") continue
-  for (j = 1; j <= nf; j++) {
-   if (j == i || f_img[j] != f_img[i] || f_zp[j] == "NA" || f_geometry[j] != "KEEP") continue
-   if (f_zp[j] - f_zp[i] > pair_max) { f_verdict[i] = "REVIEW" ; f_reason[i] = "pair_mismatch" ; f_details[i] = f_details[i] " pair_difference=" sprintf("%.3f", f_zp[j] - f_zp[i]) }
+  if (f_verdict[i] == "KEEP" && f_zp[i] != "NA") {
+   delta = best_pair_zp[f_img[i]] - f_zp[i]
+   if (delta > pair_max) { f_verdict[i] = "REVIEW" ; f_reason[i] = "pair_mismatch" ; f_details[i] = f_details[i] " pair_difference=" sprintf("%.3f", delta) }
+  }
+  # The independent visual template provides context only; it cannot promote a frame.
+  n = f_n_sky[i]
+  if (f_verdict[i] == "REVIEW" && n > 0) {
+   for (j = 1; j <= n; j++) pattern[j] = f_sky[i, j]
+   nref = subtract_sky_reference(i, pattern, n, 1)
+   if (nref) f_details[i] = f_details[i] " visual_reference_nights=" nref " visual_sky_excess_pct=" sprintf("%.3f", sky_span(pattern,n)) " clear_reference=" f_visual_ref[i]
   }
  }
  for (i = 1; i <= nf; i++) printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", f_frame[i], f_img[i], f_verdict[i], f_reason[i], f_camera[i], f_field[i], f_details[i]
-}' "$WORK_TMP/frames.tsv" > "$WORK_TMP/verdicts.tsv" || die "could not determine frame quality verdicts"
+}' "$WORK_TMP/frames.tsv" > "$WORK_TMP/primary.tsv" || die "could not determine frame quality verdicts"
+python3 "$SCRIPTDIR/archive_quality_context.py" --quality "$QUALITY_DIR" --primary "$WORK_TMP/primary.tsv" \
+ --labels "$WORK_TMP/labels.tsv" > "$WORK_TMP/verdicts.tsv" || exit 2
 VERDICTS="$QUALITY_DIR/verdicts_${RUN_STAMP}.tsv"
-cp "$WORK_TMP/verdicts.tsv" "$VERDICTS"
+mv "$WORK_TMP/verdicts.tsv" "$VERDICTS" || exit 2
 
 ##### Built-in checks #####
 SANITY_FAILED=0
@@ -764,93 +776,22 @@ if echo "$ALT_CHECK" | grep -q '^FAILED'; then
 fi
 
 ##### Report #####
-log "verdicts of $(wc -l < "$WORK_TMP/verdicts.tsv" | tr -d ' ') measured frames (in $VERDICTS):"
-awk -F'\t' '{ n[$5 " " $3 " " $4]++ } END { for (k in n) printf "  %-60s %d\n", k, n[k] }' "$WORK_TMP/verdicts.tsv" | sort
+log "verdicts of $(wc -l < "$VERDICTS" | tr -d ' ') measured frames (in $VERDICTS):"
+awk -F'\t' '{ n[$5 " " $3 " " $4]++ } END { for (k in n) printf "  %-60s %d\n", k, n[k] }' "$VERDICTS" | sort
 
-# The frames that are still in good_wcs_fd_images/ and have to move
-awk -F'\t' '$3 == "REVIEW" || $3 == "REJECT" {print $1 "\t" $2 "\t" $3 "\t" $4}' "$WORK_TMP/verdicts.tsv" |
- while IFS=$'\t' read -r FRAME IMG VERDICT REASON; do
- if [ -f "$GOOD_DIR/$IMG/$FRAME" ]; then
-  printf '%s\t%s\t%s\t%s\n' "$FRAME" "$IMG" "$VERDICT" "$REASON"
- fi
-done > "$WORK_TMP/to_move.tsv"
-N_TO_MOVE=$(wc -l < "$WORK_TMP/to_move.tsv" | tr -d ' ')
-log "$N_TO_MOVE frames to move out of good_wcs_fd_images/"
-
-##### A sample of frames to be sorted by eye #####
-if [ -n "$LABEL_SAMPLE_DIR" ]; then
- mkdir -p "$LABEL_SAMPLE_DIR/good" "$LABEL_SAMPLE_DIR/bad" || die "cannot create $LABEL_SAMPLE_DIR"
- # a third of each verdict (more of the others when one is short), at random
- awk -F'\t' -v n="$LABEL_SAMPLE_N" -v seed="$RUN_STAMP" '
- BEGIN { srand(substr(seed, 10) + 0) }
- $4 != "sorted_as_good" && $4 != "sorted_as_bad" { k = $3 ; cnt[k]++ ; row[k, cnt[k]] = $1 "\t" $2 }
- END {
-  split("KEEP REVIEW REJECT", order, " ")
-  left = n
-  for (o = 1; o <= 3; o++) {
-   k = order[o] ; want = int(left / (4 - o) + 0.5)
-   if (want > cnt[k]) want = cnt[k]
-   for (i = 1; i <= want; i++) {
-    # a random pick without repetition (the picked row is replaced by the last unpicked one)
-    j = int(rand() * (cnt[k] - i + 1)) + 1
-    print row[k, j]
-    row[k, j] = row[k, cnt[k] - i + 1]
-   }
-   left -= want
-  }
- }' "$WORK_TMP/verdicts.tsv" > "$WORK_TMP/label_sample.tsv"
- N_LINKED=0
- while IFS=$'\t' read -r FRAME IMG; do
-  SRC="$GOOD_DIR/$IMG/$FRAME"
-  if [ ! -f "$SRC" ]; then
-   SRC=$(find "$QUALITY_DIR/review" "$QUALITY_DIR/rejected" -name "$FRAME" -type f 2>/dev/null | head -n 1)
-  fi
-  [ -n "$SRC" ] && [ -f "$SRC" ] || continue
-  [ -e "$LABEL_SAMPLE_DIR/$FRAME" ] && continue
-  ln "$SRC" "$LABEL_SAMPLE_DIR/$FRAME" 2>/dev/null || die "cannot hard-link $SRC into $LABEL_SAMPLE_DIR (it must be on the same file system)"
-  N_LINKED=$((N_LINKED + 1))
- done < "$WORK_TMP/label_sample.tsv"
- log "hard-linked $N_LINKED frames into $LABEL_SAMPLE_DIR (verdicts in $VERDICTS); sort them with"
- echo "  cd $LABEL_SAMPLE_DIR && for i in *.fits ;do echo \$i ; ~/vast_test/vast/pgfv -- \"\$i\" &>/dev/null && mv -v -- \"\$i\" good/ && continue ; mv -v -- \"\$i\" bad/ ;done"
- echo "  and record the labels with: $0 --read-labels $LABEL_SAMPLE_DIR"
-fi
-
-if [ $SANITY_FAILED -ne 0 ]; then
- log "A BUILT-IN CHECK FAILED (see the check: lines above) - nothing is moved. A wrong site, clock or ephemeris would make every twilight and moonlight verdict wrong."
+if [ "$SANITY_FAILED" -ne 0 ]; then
+ log "A built-in check failed. Inspect the camera sky and altitude checks above before moving frames."
  exit 3
 fi
-
-if [ $EXECUTE -eq 0 ]; then
- log "dry run: nothing moved (add --execute)"
- awk -F'\t' '{ folder = "rejected" ; if ($3 == "REVIEW") folder = "review" ; printf "  would move %s/%s -> %s/%s/\n", $2, $1, folder, $4 }' "$WORK_TMP/to_move.tsv" | head -n 20
- if [ "$N_TO_MOVE" -gt 20 ]; then
-  echo "  ... and $((N_TO_MOVE - 20)) more"
- fi
- exit 0
+if [ "$EXECUTE" -eq 1 ]; then
+ EXECUTE_ARGS+=(--apply-visual)
+ PLAN="$QUALITY_DIR/moves_${RUN_STAMP}.tsv"
+else
+ PLAN="$QUALITY_DIR/plan_${RUN_STAMP}.tsv"
 fi
-
-##### Move #####
-MANIFEST="$QUALITY_DIR/moves_${RUN_STAMP}.tsv"
-printf 'time\tframe\tfrom\tto\tverdict\treason\n' > "$MANIFEST"
-N_MOVED=0
-while IFS=$'\t' read -r FRAME IMG VERDICT REASON; do
- if [ "$VERDICT" = "REVIEW" ]; then
-  DEST="$QUALITY_DIR/review/$REASON"
- else
-  DEST="$QUALITY_DIR/rejected/$REASON"
- fi
- mkdir -p "$DEST/good" "$DEST/bad" || { log "ERROR: cannot create $DEST"; exit 2; }
- if [ -e "$DEST/$FRAME" ] || [ -L "$DEST/$FRAME" ]; then
-  log "WARNING: $DEST/$FRAME exists already - $GOOD_DIR/$IMG/$FRAME left where it is"
-  continue
- fi
- if ! mv -nT -- "$GOOD_DIR/$IMG/$FRAME" "$DEST/$FRAME" ||
-    [ -e "$GOOD_DIR/$IMG/$FRAME" ] || [ -L "$GOOD_DIR/$IMG/$FRAME" ] || [ ! -f "$DEST/$FRAME" ]; then
-  log "ERROR: could not move $GOOD_DIR/$IMG/$FRAME to $DEST/"
-  exit 2
- fi
- printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$FRAME" "$GOOD_DIR/$IMG" "$DEST" "$VERDICT" "$REASON" >> "$MANIFEST"
- N_MOVED=$((N_MOVED + 1))
-done < "$WORK_TMP/to_move.tsv"
-log "moved $N_MOVED frames (manifest $MANIFEST)"
-exit 0
+queue_tool reconcile --verdicts "$VERDICTS" --plan "$PLAN" "${EXECUTE_ARGS[@]}" || exit 2
+if [ -n "$LABEL_SAMPLE_DIR" ]; then
+ python3 "$SCRIPTDIR/archive_quality_sample.py" make --workdir "$WORKDIR" --verdicts "$VERDICTS" \
+  --output "$LABEL_SAMPLE_DIR" --count "$LABEL_SAMPLE_N" --remember --lock-fd 9 || exit 2
+fi
+exit "$MEASUREMENT_EXIT"
