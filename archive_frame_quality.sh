@@ -30,7 +30,9 @@
 #               BASELINE_PERCENTILE of the field's dark-time frames, cell by cell, so fields
 #               that are never high in the sky are judged by their own best frames):
 #               localized losses can trigger REJECT. Uniform attenuation or a shallow limiting
-#               magnitude alone triggers REVIEW when outside the KEEP limits; the two frames of an upload that disagree by more than
+#               magnitude alone triggers REVIEW when outside the KEEP limits. A mild uniform
+#               loss can pass with confirming evidence from an adjacent exposure. Two frames
+#               of an upload that disagree by more than
 #               PAIR_MAX_ZP_DIFFERENCE_MAG: the worse one -> REVIEW (pair_mismatch)
 #  5. a frame that would be kept but is more than FLOOR_BELOW_CAMERA_CLEAR_MAG (1 mag) below
 #               the camera's airmass-corrected clear sky -> REVIEW (the best frames of a field
@@ -113,6 +115,17 @@ MIN_SKY_REFERENCE_NIGHTS=3
 KEEP_MAX_FOUND_DEFICIT=0.2
 REJECT_MIN_FOUND_DEFICIT=0.5
 PAIR_MAX_ZP_DIFFERENCE_MAG=0.3
+# A mild, nearly uniform loss needs confirming evidence from an adjacent exposure.
+UNIFORM_PAIR_MAX_MEDIAN_MAG=0.12
+UNIFORM_PAIR_MAX_RELATIVE_PATCH_MAG=0.05
+UNIFORM_PAIR_MAX_FOUND_DEFICIT=0.02
+UNIFORM_PAIR_MAX_SKY_PERCENT=1.0
+UNIFORM_PAIR_MAX_DELTA_SKY_PERCENT=0.30
+UNIFORM_PAIR_MAX_DELTA_CELL_ZP_MAG=0.02
+UNIFORM_PAIR_MAX_DELTA_ZP_MAG=0.03
+UNIFORM_PAIR_MAX_POINTING_DEG=0.25
+UNIFORM_PAIR_MAX_SECONDS=180
+UNIFORM_PAIR_MIN_CELLS=18
 FOCUS_MAX_FWHM_FACTOR=2.0
 TRAILED_MIN_ELONGATION=1.6
 BASELINE_PERCENTILE=90
@@ -411,7 +424,7 @@ BEGIN {
   if (ha < 0) ha += 360
   side = (ha < 180 ? "rising" : "setting")
  }
- print frame, v["img_dir"], camera, field, v["status"], v["sun_alt"], v["moon_sky_brightening"], v["lim_mag"], v["fwhm"], v["elongation"], v["sky_rate"], v["center_alt"], v["header_centalt"], lab, v["center_airmass"], raw, v["cell_airmass"], v["cell_found"], dark, ok, k_tool, v["cells"], v["cell_sky"], side, night, geom_verdict[frame], geom_reason[frame], geom_details[frame]
+ print frame, v["img_dir"], camera, field, v["status"], v["sun_alt"], v["moon_sky_brightening"], v["lim_mag"], v["fwhm"], v["elongation"], v["sky_rate"], v["center_alt"], v["header_centalt"], lab, v["center_airmass"], raw, v["cell_airmass"], v["cell_found"], dark, ok, k_tool, v["cells"], v["cell_sky"], side, night, geom_verdict[frame], geom_reason[frame], geom_details[frame], jd, ra, v["center_dec"]
 }' "$WORK_TMP/measured.txt" > "$WORK_TMP/frames_raw.tsv" || die "could not parse frame measurements"
 
 # The extinction coefficient of every camera: a straight line through the clear-sky upper
@@ -490,7 +503,7 @@ BEGIN {
   else if (dm > moon) print "SKY\t" camera "|moon\t" $11 > samples
   else if (dm < 0.05) print "SKY\t" camera "|dark\t" $11 > samples
  }
- print frame, $2, camera, field, $5, $6, $7, zp, lim, $9, $10, $11, $12, $13, lab, cells, found, sprintf("%.4f", k), $22, $23, $24, $25, $15, $26, $27, $28
+ print frame, $2, camera, field, $5, $6, $7, zp, lim, $9, $10, $11, $12, $13, lab, cells, found, sprintf("%.4f", k), $22, $23, $24, $25, $15, $26, $27, $28, $29, $30, $31
 }' "$WORK_TMP/frames_raw.tsv" > "$WORK_TMP/frames.tsv" || die "could not fit field measurements"
 percentiles < "$WORK_TMP/samples.tsv" > "$WORK_TMP/baselines.tsv"
 
@@ -499,6 +512,7 @@ percentiles < "$WORK_TMP/samples.tsv" > "$WORK_TMP/baselines.tsv"
 # 9 lim_corr 10 fwhm 11 elongation 12 sky_rate 13 center_alt 14 header_centalt 15 label
 # 16 cell zp_corr 17 cell found fraction 18 extinction 19 cell grid 20 cell sky
 # 21 meridian side 22 observing night 23 center airmass 24–26 geometry verdict, reason, details
+# 27 JD 28 center RA 29 center Dec
 awk -F'\t' -v twilight="$TWILIGHT_SUN_ALT_DEG" \
  -v floor_mag="$FLOOR_BELOW_CAMERA_CLEAR_MAG" -v keep_median="$KEEP_MAX_MEDIAN_DEFICIT_MAG" -v reject_median="$REJECT_MIN_MEDIAN_DEFICIT_MAG" \
  -v keep_patch="$KEEP_MAX_PATCH_DEFICIT_MAG" -v reject_patch="$REJECT_MIN_PATCH_DEFICIT_MAG" \
@@ -506,6 +520,11 @@ awk -F'\t' -v twilight="$TWILIGHT_SUN_ALT_DEG" \
  -v reject_found="$REJECT_MIN_FOUND_DEFICIT" -v pair_max="$PAIR_MAX_ZP_DIFFERENCE_MAG" -v fwhm_factor="$FOCUS_MAX_FWHM_FACTOR" \
  -v keep_cell_fraction="$KEEP_MIN_CELL_FRACTION" \
  -v keep_sky="$KEEP_MAX_SKY_RESIDUAL_PERCENT" -v min_sky_nights="$MIN_SKY_REFERENCE_NIGHTS" \
+ -v uniform_median="$UNIFORM_PAIR_MAX_MEDIAN_MAG" -v uniform_patch="$UNIFORM_PAIR_MAX_RELATIVE_PATCH_MAG" \
+ -v uniform_found="$UNIFORM_PAIR_MAX_FOUND_DEFICIT" -v uniform_sky="$UNIFORM_PAIR_MAX_SKY_PERCENT" \
+ -v uniform_delta_sky="$UNIFORM_PAIR_MAX_DELTA_SKY_PERCENT" -v uniform_delta_cell_zp="$UNIFORM_PAIR_MAX_DELTA_CELL_ZP_MAG" \
+ -v uniform_delta_zp="$UNIFORM_PAIR_MAX_DELTA_ZP_MAG" -v uniform_pointing="$UNIFORM_PAIR_MAX_POINTING_DEG" \
+ -v uniform_seconds="$UNIFORM_PAIR_MAX_SECONDS" -v uniform_cells="$UNIFORM_PAIR_MIN_CELLS" \
  -v trailed="$TRAILED_MIN_ELONGATION" -v min_field="$MIN_FIELD_FRAMES" -v baselines_file="$WORK_TMP/baselines.tsv" '
 function sort_values(values, n,   i, j, v) {
  for (i = 2; i <= n; i++) {
@@ -577,11 +596,43 @@ function subtract_sky_reference(i, pattern, n, visual,   group, j, ref, count, c
  for (cell = 1; cell <= n; cell++) pattern[cell] -= typical[cell]
  return count
 }
+function absolute(x) { return (x < 0 ? -x : x) }
+# Compare the nearest registered exposure. Use 10th to 90th percentile spans
+# for the change in background and zero point across the field.
+function uniform_pair_evidence(i,   img, k, j, mate, dt, seconds, dx, dy, dz, n, cell, zcount, sky_delta, zp_delta, a, b, sky_span_pct, zp_span) {
+ img = f_img[i]
+ if (bad_upload[img]) return ""
+ for (k = 1; k <= n_pair_members[img]; k++) {
+  j = pair_members[img, k]
+  if (j == i || f_sky_group[i] != f_sky_group[j] || f_night[i] != f_night[j]) continue
+  if ((f_verdict[j] != "KEEP" && f_reason[j] != "transparency") || best_pair_zp[img] - f_zp[j] > pair_max) continue
+  dt = 86400 * absolute(f_jd[i] - f_jd[j])
+  if (dt <= 0 || dt > uniform_seconds) continue
+  dx = f_x[i] - f_x[j] ; dy = f_y[i] - f_y[j] ; dz = f_z[i] - f_z[j]
+  if (dx * dx + dy * dy + dz * dz > uniform_chord_squared) continue
+  if (!mate || dt < seconds || (dt == seconds && f_frame[j] < f_frame[mate])) { mate = j ; seconds = dt }
+ }
+ if (!mate || absolute(f_zp[i] - f_zp[mate]) > uniform_delta_zp) return ""
+ n = f_n_sky[i]
+ split(f_pair_cells[i], a, ",") ; split(f_pair_cells[mate], b, ",")
+ for (cell = 1; cell <= n; cell++) {
+  sky_delta[cell] = f_sky[i, cell] - f_sky[mate, cell]
+  if (a[cell] != "NA" && a[cell] != "" && b[cell] != "NA" && b[cell] != "") zp_delta[++zcount] = a[cell] - b[cell]
+ }
+ if (zcount < uniform_cells) return ""
+ sort_values(sky_delta, n) ; sort_values(zp_delta, zcount)
+ sky_span_pct = quantile(sky_delta, n, 0.9) - quantile(sky_delta, n, 0.1)
+ zp_span = quantile(zp_delta, zcount, 0.9) - quantile(zp_delta, zcount, 0.1)
+ if (sky_span_pct > uniform_delta_sky || zp_span > uniform_delta_cell_zp) return ""
+ return " uniform_pair_mate=" f_frame[mate] " uniform_pair_sky_delta_pct=" sprintf("%.3f", sky_span_pct) " uniform_pair_zp_span_mag=" sprintf("%.3f", zp_span) " uniform_pair_seconds=" sprintf("%.1f", seconds)
+}
 BEGIN {
  twilight += 0 ; floor_mag += 0 ; keep_median += 0 ; reject_median += 0 ; keep_patch += 0 ; reject_patch += 0
  keep_lim += 0 ; reject_lim += 0
  keep_found += 0 ; reject_found += 0 ; pair_max += 0 ; fwhm_factor += 0 ; trailed += 0 ; min_field += 0
  keep_cell_fraction += 0 ; keep_sky += 0 ; min_sky_nights += 0
+ radians = atan2(0, -1) / 180
+ uniform_chord_squared = (2 * sin(uniform_pointing * radians / 2)) ^ 2
  while ((getline line < baselines_file) > 0) {
   split(line, b, "\t") ; key = b[1] "|" b[2]
   n_base[key] = b[3] ; median_base[key] = b[4] ; pct_base[key] = b[5]
@@ -591,6 +642,7 @@ BEGIN {
 {
  frame = $1 ; img = $2 ; camera = $3 ; field = $4 ; status = $5 ; sun = $6 + 0 ; dm = $7 + 0
  zp = $8 ; lim = $9 ; fwhm = $10 ; elong = $11 ; lab = $15 ; cells = $16 ; found = $17
+ if (lab == "bad") bad_upload[img] = 1
  verdict = "" ; reason = "" ; details = ""
  n_cmp = 0 ; lim_deficit = -99
  cam_clear = ("CAMZP|" camera in pct_base) ? pct_base["CAMZP|" camera] : "NA"
@@ -676,6 +728,18 @@ BEGIN {
    group = camera "|" field "|" $19 "|" $21
    f_sky_group[nf] = group ; f_night[nf] = $22 ; f_n_sky[nf] = n_sky ; f_airmass[nf] = airmass
    for (i = 1; i <= n_sky; i++) f_sky[nf, i] = pattern[i]
+   if (complete && (verdict == "KEEP" || reason == "transparency") && lab != "bad" && n_sky >= uniform_cells &&
+       $21 != "NA" && $22 != "NA" && $27 ~ /^[0-9]+(\.[0-9]+)?$/ && $27 + 0 > 0 &&
+       $28 ~ /^[0-9]+(\.[0-9]+)?$/ && $28 <= 360 &&
+       $29 ~ /^-?[0-9]+(\.[0-9]+)?$/ && $29 >= -90 && $29 <= 90) {
+    ra = $28 * radians ; dec = $29 * radians
+    f_x[nf] = cos(dec) * cos(ra) ; f_y[nf] = cos(dec) * sin(ra) ; f_z[nf] = sin(dec)
+    f_jd[nf] = $27 ; f_pair_cells[nf] = cells
+    pair_members[img, ++n_pair_members[img]] = nf
+    if (lab == "none" && reason == "transparency" && median_deficit > keep_median && median_deficit <= uniform_median &&
+        patch_excess <= uniform_patch && patch_deficit <= keep_patch && max_found_deficit <= uniform_found &&
+        lim_deficit <= keep_lim && (cam_clear == "NA" || cam_clear - zp <= floor_mag)) f_uniform[nf] = 1
+   }
    if ($21 != "NA" && $22 != "NA" && sun <= twilight && dm <= 0.05 && zp != "NA" && lab != "bad") {
     ref_key = group SUBSEP $22
     if (verdict == "KEEP") {
@@ -698,13 +762,19 @@ END {
   sky_refs[1, group, ++n_sky_refs[1, group]] = visual_ref[key]
  }
  for (i = 1; i <= nf; i++) {
-  if (f_verdict[i] != "KEEP") continue
+  if (f_verdict[i] != "KEEP" && !f_uniform[i]) continue
   n = f_n_sky[i]
   for (j = 1; j <= n; j++) pattern[j] = f_sky[i, j]
   raw_span = sky_span(pattern, n) ; excess = raw_span ; refs_used = 0
   if (raw_span > keep_sky) {
    refs_used = subtract_sky_reference(i, pattern, n, 0)
    if (refs_used) excess = sky_span(pattern, n)
+  }
+  if (f_uniform[i]) {
+   if (excess <= uniform_sky && best_pair_zp[f_img[i]] - f_zp[i] <= pair_max) {
+    f_uniform_sky_ok[i] = 1 ; f_uniform_sky[i] = excess
+   }
+   continue
   }
   f_details[i] = f_details[i] " sky_residual_pct=" sprintf("%.3f", raw_span) " sky_excess_pct=" sprintf("%.3f", excess) " sky_reference_nights=" refs_used " airmass=" f_airmass[i]
   if (excess > keep_sky) { f_verdict[i] = "REVIEW" ; f_reason[i] = "sky_structure" }
@@ -714,6 +784,10 @@ END {
   if (f_verdict[i] == "KEEP" && f_zp[i] != "NA") {
    delta = best_pair_zp[f_img[i]] - f_zp[i]
    if (delta > pair_max) { f_verdict[i] = "REVIEW" ; f_reason[i] = "pair_mismatch" ; f_details[i] = f_details[i] " pair_difference=" sprintf("%.3f", delta) }
+  }
+  if (f_uniform_sky_ok[i]) {
+   evidence = uniform_pair_evidence(i)
+   if (evidence != "") f_details[i] = f_details[i] " uniform_pair_sky_excess_pct=" sprintf("%.3f", f_uniform_sky[i]) evidence
   }
   # The independent visual template provides context only; it cannot promote a frame.
   n = f_n_sky[i]

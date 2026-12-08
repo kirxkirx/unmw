@@ -203,6 +203,54 @@ def test_uniform_loss_and_independent_clear_nights(workdir):
     assert rows[twilight.name][2:4] == ["REJECT", "twilight"]
 
 
+def test_mild_uniform_pair_needs_registered_agreeing_exposures(workdir):
+    common = dict(
+        moon_sky_brightening="0", center_ra="100", center_dec="5", site_lon="0",
+        center_alt="35", header_centalt="35", cells="6x4",
+        cell_airmass=",".join(["1.7"] * 24), cell_found=",".join(["9/10"] * 24),
+        cell_sky=",".join(["100"] * 24),
+    )
+
+    def exposure(name, upload, jd, zp, label=None, **overrides):
+        return frame(
+            workdir, name, f"good_wcs_fd_images/{upload}", label,
+            **dict(common, img_dir=upload, jd=str(jd), cell_zp_corr=",".join([zp] * 24)) | overrides,
+        )
+
+    for i in range(10):
+        exposure(f"baseline{i}", f"img_baseline{i}", 2461000.1 + i, "20.00")
+    first = 2461010.1
+
+    def pair(name, mate_delta=0.0005, target_overrides=None, **mate_overrides):
+        upload = f"img_{name}"
+        target = exposure(f"{name}_a", upload, first, "19.89", **(target_overrides or {}))
+        mate = exposure(f"{name}_b", upload, first + mate_delta, "19.89", **mate_overrides)
+        return target, mate
+
+    good, mate = pair("stable")
+    bad_mate_target, bad_mate = pair("bad_mate", label="bad")
+    poor_pointing, _ = pair("poor_pointing", center_ra="100.5")
+    delayed, _ = pair("delayed", mate_delta=0.004)
+    drifting, _ = pair("drifting", cell_zp_corr=",".join(["19.87"] * 12 + ["19.91"] * 12))
+    sky = ",".join(str(100 + 10 * (-1) ** (i % 6 + i // 6)) for i in range(24))
+    cloudy, _ = pair("cloudy", cell_sky=sky, target_overrides={"cell_sky": sky})
+    high_moon, geometry_reject = pair("high_moon", moon_separation="29")
+    unpaired = exposure("unpaired", "img_unpaired", first, "19.89")
+
+    classifier(workdir)
+    verdicts, = (workdir / "frame_quality").glob("verdicts_*.tsv")
+    with verdicts.open() as stream:
+        rows = {row[0]: row for row in csv.reader(stream, delimiter="\t")}
+    for target, other in ((good, mate), (mate, good)):
+        assert rows[target.name][2:4] == ["KEEP", "uniform_transparency_pair"]
+        assert f"uniform_pair_mate={other.name}" in rows[target.name][6]
+        assert "primary=REVIEW/transparency" in rows[target.name][6]
+    for target in (bad_mate_target, poor_pointing, delayed, drifting, cloudy, high_moon, unpaired):
+        assert rows[target.name][2:4] == ["REVIEW", "transparency"]
+    assert rows[bad_mate.name][2:4] == ["REJECT", "sorted_as_bad"]
+    assert rows[geometry_reject.name][2:4] == ["REJECT", "moon_separation"]
+
+
 def test_review_index_refreshes_after_measurement_replacement(workdir, monkeypatch):
     import review_archive_frames as review
 
@@ -243,6 +291,8 @@ def test_followup_uses_two_independent_primary_uploads_and_preserves_visual_deci
     add("b", "second", 11, "REVIEW", "bad", "1")
     add("mate", "first", -13, "KEEP")
     add("target", "third", 0, "KEEP")
+    add("uniform", "uniform_upload", 0, "REVIEW")
+    rows[-1][-1] = "uniform_pair_mate=compatible"
     add("human", "fourth", -1, "KEEP", "good")
     add("distant", "fifth", 0, "KEEP", ra="80")
     add("late", "sixth", 80, "KEEP")
@@ -261,10 +311,12 @@ def test_followup_uses_two_independent_primary_uploads_and_preserves_visual_deci
     assert result["mate"][2:4] == ("REVIEW", "reviewed_bad_mate")
     assert result["target"][2:4] == ("REVIEW", "nearby_bad_uploads")
     assert "review_evidence=a,b" in result["target"][6]
+    assert result["uniform"][2:4] == ("REVIEW", "nearby_bad_uploads")
     assert result["human"][3] == "sorted_as_good"
     assert all(result[name][2] == "KEEP" for name in ("distant", "late", "othercam"))
     add("mixed", "second", 12, "REVIEW", "good")
     origins.add("mixed")
     assert judged()["target"][2] == "KEEP"
+    assert judged()["uniform"][2:4] == ("KEEP", "uniform_transparency_pair")
     (tmp_path / "label_sources.tsv").write_text("2026-12-07\ta\tnone\tbad\t/samples/batch\n")
     assert "a" not in primary_review_origins(tmp_path)

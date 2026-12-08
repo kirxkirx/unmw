@@ -99,6 +99,9 @@ def contextual_verdicts(rows, labels, origins, measurements):
         geo = eligibility[name]
         point = positions[name]
         primary = f"primary={verdict}/{reason}"
+        if (label == "none" and geo.verdict == "KEEP" and point and verdict == "REVIEW"
+                and reason == "transparency" and " uniform_pair_mate=" in f" {details}"):
+            verdict, reason = "KEEP", "uniform_transparency_pair"
         if label == "bad":
             verdict, reason = "REJECT", "sorted_as_bad"
         elif label == "good" and geo.verdict == "KEEP":
