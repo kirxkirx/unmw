@@ -175,7 +175,7 @@ function is_high_priority_field {
 # whole server, not about one camera.
 #  - The warning: when the free space is below its soft limit
 #    (WARN_ON_LOW_DISK_SPACE_SOFTLIMIT_KB), VaST writes a line like
-#     WARNING: server tau is low on disk space, only 81242 MB free at .
+#     WARNING: server tau is low on disk space, only 79.3 GB free at .
 #    into the processing log of the field. The summary page shows it in the
 #    Comments column, and post_disk_space_warning_to_slack posts it to
 #    SLACK_WEBHOOK_URL_TEAM at most once per hour.

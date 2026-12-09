@@ -732,7 +732,7 @@ its lists.
   processing log of a field has VaST's disk space warning (free space below
   `WARN_ON_LOW_DISK_SPACE_SOFTLIMIT_KB`, default 100 GB), the line shown in red
   on the summary page, followed by a link to that page, e.g. `:warning: WARNING:
-  server tau is low on disk space, only 81242 MB free at .` and `Processing log:
+  server tau is low on disk space, only 79.3 GB free at .` and `Processing log:
   <summary page URL>`. All the cameras share the disk, so the server gets at most
   one such message per hour. The time of the last delivered message is kept in
   `DATA_PROCESSING_ROOT/disk_space_slack_alert.state`; a failed POST (curl
@@ -748,11 +748,11 @@ its lists.
   which describes no field, on the summary page of the half-night (the page is
   started if there is none yet), and a Slack message like
   `:rotating_light: *Processing stopped - disk full*: ERROR: server tau is out
-  of disk space, only 0 MB free at /data_ssd/NMW-TexasTech/workdir - new
+  of disk space, only 0.0 GB free at /data_ssd/NMW-TexasTech/workdir - new
   uploads are refused until disk space is freed.`; when they are accepted
   again, a RESOLVED row and a message like `:white_check_mark: *Disk space issue
   resolved - processing can restart*: INFO: server tau has sufficient free disk
-  space available: 152340 MB at /data_ssd/NMW-TexasTech/workdir - new uploads
+  space available: 148.8 GB at /data_ssd/NMW-TexasTech/workdir - new uploads
   are accepted again.` (WARNING instead of INFO while the disk is still below
   the soft limit). The Slack messages link the summary page. Each is reported
   once: the summary page and Slack each remember what they were told last, in

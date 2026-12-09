@@ -23,7 +23,7 @@ from tests.test_roof_closed_alert import (DUMMY_WEBHOOK, REPO, _run_combine_repo
                                           ok_report, read_posts, slack_text)
 
 
-WARNING = 'WARNING: server tau is low on disk space, only 81242 MB free at .'
+WARNING = 'WARNING: server tau is low on disk space, only 79.3 GB free at .'
 # upload.py3 refuses uploads below this many KB free: far more than any disk has
 NO_DISK_IS_THIS_LARGE_KB = '999999999999999'
 STOPPED_PREFIX = ':rotating_light: *Processing stopped - disk full*: ERROR: server '
@@ -203,7 +203,7 @@ def test_disk_full_is_reported_once_then_resolved_once(full_box, existing_page):
     assert 'results_' not in row  # sort_workdir_images.sh reads only the rows of runs
     comment = row_cells[-1]
     assert comment.startswith('Processing stopped - disk full: ERROR: server ') and comment.endswith(REFUSED)
-    assert ' is out of disk space, only ' in comment and ' MB free at {}'.format(box.data.resolve()) in comment
+    assert ' is out of disk space, only ' in comment and ' GB free at {}'.format(box.data.resolve()) in comment
     # the field processed in the same run still gets its row, after the DISK FULL one
     lines = summary.read_text().splitlines()
     assert [i for i, line in enumerate(lines) if 'DISK FULL' in line][0] < [
@@ -319,10 +319,13 @@ def test_check_disk_space_command_line(tmp_path):
                               capture_output=True, text=True, env=full_env, cwd=str(tmp_path), timeout=60)
     ok = check(ENOUGH)
     assert ok.returncode == 0 and ok.stdout.startswith('server ') and ' has sufficient free disk space' in ok.stdout
+    assert f' GB at {tmp_path}' in ok.stdout
     low = check(STILL_LOW)
     assert low.returncode == 1 and low.stdout.startswith('WARNING: server ') and 'low on disk space' in low.stdout
+    assert f' GB free at {tmp_path}' in low.stdout
     full = check(FULL)
     assert full.returncode == 2 and full.stdout.startswith('ERROR: server ') and 'out of disk space' in full.stdout
+    assert f' GB free at {tmp_path}' in full.stdout
     # never as CGI: there it is an ordinary request
     cgi = check(dict(FULL, GATEWAY_INTERFACE='CGI/1.1', REQUEST_METHOD='GET'))
     assert 'Content-Type: text/plain' in cgi.stdout and 'UNMW_STATUS:' in cgi.stdout

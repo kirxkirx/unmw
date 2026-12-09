@@ -438,7 +438,7 @@ function check_btrfs_metadata_space() {
     local sysfs_root="${UNMW_BTRFS_SYSFS_ROOT:-/sys/fs/btrfs}"
     local fstype source devname fs_dir uuid_dir dev_dir kind n mountpoint
     local device_bytes=0 allocated=0 meta_total meta_used global_rsv
-    local unallocated headroom
+    local unallocated headroom unallocated_gb headroom_gb
     # a DUP metadata block group needs up to 2 x 1 GiB of unallocated space
     local min_unallocated=$((2 * 1024 * 1024 * 1024))
     # below this much reservable metadata space the next busy night fails
@@ -497,11 +497,14 @@ function check_btrfs_metadata_space() {
     if [ "$unallocated" -ge "$min_unallocated" ];then
      return 0
     fi
+    # Keep small amounts of metadata headroom visible in GB.
+    unallocated_gb=$(awk -v bytes="$unallocated" 'BEGIN {printf "%.3f", bytes / (1024 * 1024 * 1024)}')
+    headroom_gb=$(awk -v bytes="$headroom" 'BEGIN {printf "%.3f", bytes / (1024 * 1024 * 1024)}')
     if [ "$headroom" -lt "$min_headroom" ];then
-     echo "ERROR: server $HOSTNAME is out of disk space at $dir_to_check: btrfs metadata is exhausted ($((unallocated / 1024 / 1024)) MB unallocated, $((headroom / 1024 / 1024)) MB metadata headroom) although df reports free space - run 'btrfs balance start -dusage=50 $mountpoint' as root"
+     echo "ERROR: server $HOSTNAME is out of disk space at $dir_to_check: btrfs metadata is exhausted ($unallocated_gb GB unallocated, $headroom_gb GB metadata headroom) although df reports free space - run 'btrfs balance start -dusage=50 $mountpoint' as root"
      return 2
     fi
-    echo "WARNING: server $HOSTNAME is low on disk space at $dir_to_check: btrfs has only $((unallocated / 1024 / 1024)) MB unallocated, metadata cannot grow beyond its $((headroom / 1024 / 1024)) MB headroom - run 'btrfs balance start -dusage=50 $mountpoint' as root"
+    echo "WARNING: server $HOSTNAME is low on disk space at $dir_to_check: btrfs has only $unallocated_gb GB unallocated, metadata cannot grow beyond its $headroom_gb GB headroom - run 'btrfs balance start -dusage=50 $mountpoint' as root"
     return 1
 }
 
@@ -519,7 +522,7 @@ function check_free_space() {
      dirs_to_check="."
     fi
 
-    local free_space_kb
+    local free_space_kb free_space_gb
     local overall_status=0
     local btrfs_status
     local already_checked=""
@@ -561,13 +564,14 @@ function check_free_space() {
 
         # Use 'df -k' for portability across Linux, macOS, and FreeBSD
         free_space_kb=$(df -k "$dir_to_check" | awk 'NR==2 {print $4}')
+        free_space_gb=$(awk -v kb="$free_space_kb" 'BEGIN {printf "%.1f", kb / (1024 * 1024)}')
 
         if [ "$free_space_kb" -ge "$required_space_kb_softlimit" ]; then
-            echo "server $HOSTNAME has sufficient free disk space available: $((free_space_kb / 1024)) MB at $dir_to_check"
+            echo "server $HOSTNAME has sufficient free disk space available: $free_space_gb GB at $dir_to_check"
         elif [ "$free_space_kb" -ge "$required_space_kb_hardlimit" ]; then
-            echo "WARNING: server $HOSTNAME is low on disk space, only $((free_space_kb / 1024)) MB free at $dir_to_check"
+            echo "WARNING: server $HOSTNAME is low on disk space, only $free_space_gb GB free at $dir_to_check"
         else
-            echo "ERROR: server $HOSTNAME is out of disk space, only $((free_space_kb / 1024)) MB free at $dir_to_check"
+            echo "ERROR: server $HOSTNAME is out of disk space, only $free_space_gb GB free at $dir_to_check"
             overall_status=1
         fi
 

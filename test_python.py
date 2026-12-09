@@ -2687,6 +2687,22 @@ GIB = 1024 ** 3
 MIB = 1024 ** 2
 
 
+@pytest.mark.parametrize('free_kb,expected_status,display', [
+    (100 * 1024**2, 'OK', '100.0 GB'),
+    (81242 * 1024, 'WARNING', '79.3 GB'),
+    (5 * 1024**2, 'WARNING', '5.0 GB'),
+    (5 * 1024**2 - 1, 'ERROR', '5.0 GB'),
+    (512 * 1024, 'ERROR', '0.5 GB'),
+])
+def test_upload_disk_space_report(monkeypatch, free_kb, expected_status, display):
+    monkeypatch.setattr(up, 'get_disk_space_limits', lambda: (100 * 1024**2, 5 * 1024**2))
+    monkeypatch.setattr(up, 'btrfs_space_status', None)
+    monkeypatch.setattr(os, 'statvfs', lambda path: types.SimpleNamespace(f_bavail=free_kb, f_frsize=1024))
+    status, message = up.check_disk_space_status('.')
+    assert status == expected_status
+    assert f' {display} ' in message
+
+
 def _write_int(path, value):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w') as fh:
@@ -2741,7 +2757,7 @@ def test_fs_check_healthy_btrfs_is_ok():
                                             metadata_used=int(9.9 * GIB))
         status, message = nfc.btrfs_space_status(mount, sysfs_root, mountinfo, hostname='h')
         # metadata block groups nearly full is NORMAL while new ones can be allocated
-        assert status == 'OK' and 'unallocated' in message
+        assert status == 'OK' and '600.000 GB unallocated' in message
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
 
@@ -2755,6 +2771,7 @@ def test_fs_check_no_unallocated_but_headroom_is_warning():
         status, message = nfc.btrfs_space_status(mount, sysfs_root, mountinfo, hostname='h')
         assert status == 'WARNING'
         assert 'low on disk space' in message       # combine_reports.sh surfaces this phrase
+        assert '0.001 GB unallocated' in message and '4.500 GB headroom' in message
         assert 'btrfs balance start -dusage=50' in message
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
@@ -2771,7 +2788,7 @@ def test_fs_check_tau_2026_10_06_numbers_are_error():
         status, message = nfc.btrfs_space_status(mount, sysfs_root, mountinfo, hostname='tau')
         assert status == 'ERROR'
         assert message.startswith('ERROR: server tau is out of disk space at')
-        assert '1 MB unallocated' in message and '5 MB metadata headroom' in message
+        assert '0.001 GB unallocated, 0.005 GB metadata headroom' in message
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
 
@@ -2858,13 +2875,14 @@ def test_fs_check_bash_twin_matches_python():
         code, out = _run_bash_twin(sandbox, sysfs_root, mount, 'btrfs')
         assert code == 2, out
         assert out.startswith('ERROR: server h is out of disk space at')
-        assert '1 MB unallocated, 5 MB metadata headroom' in out
+        assert '0.001 GB unallocated, 0.005 GB metadata headroom' in out
         assert "btrfs balance start -dusage=50 /mnt/fake" in out
         # WARNING: no unallocated space, metadata still has headroom
         shutil.rmtree(sysfs_root)
         sysfs_root, _ = _fake_btrfs(sandbox, mount, unallocated=1 * MIB, metadata_used=5 * GIB)
         code, out = _run_bash_twin(sandbox, sysfs_root, mount, 'btrfs')
         assert code == 1 and 'low on disk space' in out
+        assert '0.001 GB unallocated' in out and '4.500 GB headroom' in out
         # OK: plenty unallocated -> silent
         shutil.rmtree(sysfs_root)
         sysfs_root, _ = _fake_btrfs(sandbox, mount, unallocated=600 * GIB, metadata_used=9 * GIB)

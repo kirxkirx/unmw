@@ -154,10 +154,6 @@ def btrfs_space_figures(fs_dir):
     }
 
 
-def _mb(nbytes):
-    return nbytes // (1024 * 1024)
-
-
 def btrfs_space_status(directory, sysfs_root=None, mountinfo_path=DEFAULT_MOUNTINFO,
                        hostname=None):
     """(status, message) for directory: status is 'OK', 'WARNING' or
@@ -182,22 +178,21 @@ def btrfs_space_status(directory, sysfs_root=None, mountinfo_path=DEFAULT_MOUNTI
     except (OSError, ValueError) as exc:
         return 'OK', 'btrfs check skipped: {}'.format(exc)
     advice = "run 'btrfs balance start -dusage=50 {}' as root".format(mount_point)
+    unallocated_gb = f"{fig['unallocated'] / 1024**3:.3f}"
+    headroom_gb = f"{fig['metadata_headroom'] / 1024**3:.3f}"
     if fig['unallocated'] >= BTRFS_MIN_UNALLOCATED_BYTES:
-        return 'OK', ('server {} btrfs at {}: {} MB unallocated, {} MB metadata'
-                      ' headroom'.format(hostname, directory, _mb(fig['unallocated']),
-                                         _mb(fig['metadata_headroom'])))
+        return 'OK', ('server {} btrfs at {}: {} GB unallocated, {} GB metadata'
+                      ' headroom'.format(hostname, directory, unallocated_gb, headroom_gb))
     if fig['metadata_headroom'] < BTRFS_MIN_METADATA_HEADROOM_BYTES:
         return 'ERROR', (
             'ERROR: server {} is out of disk space at {}: btrfs metadata is'
-            ' exhausted ({} MB unallocated, {} MB metadata headroom) although df'
+            ' exhausted ({} GB unallocated, {} GB metadata headroom) although df'
             ' reports free space - {}'.format(
-                hostname, directory, _mb(fig['unallocated']),
-                _mb(fig['metadata_headroom']), advice))
+                hostname, directory, unallocated_gb, headroom_gb, advice))
     return 'WARNING', (
-        'WARNING: server {} is low on disk space at {}: btrfs has only {} MB'
-        ' unallocated, metadata cannot grow beyond its {} MB headroom - {}'.format(
-            hostname, directory, _mb(fig['unallocated']),
-            _mb(fig['metadata_headroom']), advice))
+        'WARNING: server {} is low on disk space at {}: btrfs has only {} GB'
+        ' unallocated, metadata cannot grow beyond its {} GB headroom - {}'.format(
+            hostname, directory, unallocated_gb, headroom_gb, advice))
 
 
 def worst_status(first, second):

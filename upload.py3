@@ -177,14 +177,14 @@ def check_disk_space_status(directory: str) -> Tuple[str, str]:
     st = os.statvfs(os.path.realpath(directory))
     free_kb = (st.f_bavail * st.f_frsize) // 1024
 
-    free_mb = free_kb // 1024
+    free_gb = f"{free_kb / (1024 * 1024):.1f}"
 
     if free_kb >= softlimit_kb:
-        result = ("OK", f"server {hostname} has sufficient free disk space available: {free_mb} MB at {directory}")
+        result = ("OK", f"server {hostname} has sufficient free disk space available: {free_gb} GB at {directory}")
     elif free_kb >= hardlimit_kb:
-        result = ("WARNING", f"WARNING: server {hostname} is low on disk space, only {free_mb} MB free at {directory}")
+        result = ("WARNING", f"WARNING: server {hostname} is low on disk space, only {free_gb} GB free at {directory}")
     else:
-        result = ("ERROR", f"ERROR: server {hostname} is out of disk space, only {free_mb} MB free at {directory}")
+        result = ("ERROR", f"ERROR: server {hostname} is out of disk space, only {free_gb} GB free at {directory}")
 
     # The btrfs metadata check can only raise the severity (or add a note);
     # it never masks the classic result and never breaks the endpoint.
