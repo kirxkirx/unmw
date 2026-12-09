@@ -143,10 +143,16 @@ export REFERENCE_IMAGES=/dataX/kirx/NMW_reference_images_2012
 # Raise warning in the processing log on low disk space
 # 'util/transients/transient_factory_test31.sh' script will look for that variable
 # Default soft limit is 100 GB = 100 * 1024 * 1024 KB
+# combine_reports.sh posts this warning to SLACK_WEBHOOK_URL_TEAM (see below),
+# at most once per hour
 #export WARN_ON_LOW_DISK_SPACE_SOFTLIMIT_KB=104857600
 
 # Hard limit: reject uploads and abort processing below this threshold
 # Default hard limit is 5 GB = 5 * 1024 * 1024 KB
+# When uploads start being refused, combine_reports.sh adds a DISK FULL row to
+# the summary page and posts "Processing stopped - disk full" to
+# SLACK_WEBHOOK_URL_TEAM, once; when they are accepted again, a RESOLVED row
+# and "Disk space issue resolved - processing can restart", once
 #export WARN_ON_LOW_DISK_SPACE_HARDLIMIT_KB=5242880
 # On btrfs the checks additionally read the kernel's block group accounting
 # (/sys/fs/btrfs, no root needed): when the device is fully allocated and the
@@ -227,8 +233,15 @@ export REFERENCE_IMAGES=/dataX/kirx/NMW_reference_images_2012
 
 # Notification hooks (all optional; no notifications are sent when unset).
 # autoprocess.sh and combine_reports.sh use these to alert the team about
-# bright candidates, errors, stuck cameras and a closed observatory roof
-# (see "Notifications" in README.md).
+# bright candidates, errors, stuck cameras, a closed observatory roof, low
+# disk space and processing stopped by a full disk (see "Notifications" in
+# README.md).
+#
+# Keep the "export" in front of each hook: wrapper.sh sources this file and
+# then starts autoprocess.sh as a separate process, which sees only exported
+# variables. Without "export", the autoprocess.sh alerts (closed roof, stuck
+# camera, bright candidate) are not sent, while the combine_reports.sh
+# ones still work, as that script sources this file itself.
 #
 # CURL_USERNAME_URL_TO_EMAIL_TEAM / CURL_USERNAME_URL_TO_EMAIL_KIRX are the
 # URLs of a form-to-email relay; the scripts POST name/message/submit fields
@@ -240,7 +253,7 @@ export REFERENCE_IMAGES=/dataX/kirx/NMW_reference_images_2012
 #export CURL_USERNAME_URL_TO_EMAIL_KIRX="https://example.com/cgi-bin/formmail"
 #
 # SLACK_WEBHOOK_URL_TEAM is a Slack incoming-webhook URL; the scripts POST a
-# JSON {"text": ...} alert to it.
+# JSON {"text": ...} alert to it. It needs the "export" (see above).
 #export SLACK_WEBHOOK_URL_TEAM="https://hooks.slack.com/services/XXX/YYY/ZZZ"
 #
 # Closed observatory roof alert. When the latest new image of a field shows no

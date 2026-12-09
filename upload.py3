@@ -1631,5 +1631,12 @@ if __name__ == "__main__":
         if not valid:
             print('Archive validation failed: ' + ascii(message))
         sys.exit(0 if valid else 1)
+    elif len(sys.argv) == 3 and sys.argv[1] == '--check-disk-space' and not is_cgi:
+        # The disk check that decides whether uploads are refused, for
+        # combine_reports.sh (the disk full alert): prints its message; exit
+        # status 0 = OK, 1 = WARNING, 2 = ERROR (new uploads are refused).
+        status, message = check_disk_space_status(sys.argv[2])
+        print(message)
+        sys.exit({'OK': 0, 'WARNING': 1, 'ERROR': 2}[status])
     else:
         main()

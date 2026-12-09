@@ -171,6 +171,353 @@ function is_high_priority_field {
  return 1
 }
 
+# Low disk space alerts. All the cameras share the disk, so they are about the
+# whole server, not about one camera.
+#  - The warning: when the free space is below its soft limit
+#    (WARN_ON_LOW_DISK_SPACE_SOFTLIMIT_KB), VaST writes a line like
+#     WARNING: server tau is low on disk space, only 81242 MB free at .
+#    into the processing log of the field. The summary page shows it in the
+#    Comments column, and post_disk_space_warning_to_slack posts it to
+#    SLACK_WEBHOOK_URL_TEAM at most once per hour.
+#  - Processing stopped - disk full: below the hard limit
+#    (WARN_ON_LOW_DISK_SPACE_HARDLIMIT_KB, or when btrfs metadata is exhausted)
+#    upload.py3 refuses every new upload, so no run starts and nothing reaches
+#    the processing logs. Each run of this script asks upload.py3 itself
+#    ('upload.py3 --check-disk-space': the same check, limits and message)
+#    whether it would refuse an upload now, and report_disk_full reports the
+#    changes on the summary page (a row that describes no field) and on Slack:
+#    DISK FULL when uploads start being refused, and RESOLVED (disk space issue
+#    resolved - processing can restart) when they are accepted again. The
+#    summary page and Slack each remember what they were told last: DISK FULL
+#    is not repeated while it was the last report, and RESOLVED only follows a
+#    reported DISK FULL, once.
+# The state files below, in DATA_PROCESSING_ROOT, keep the time of the last
+# warning post and what the summary page and Slack were told last about a full
+# disk. A report is recorded before it is made and not made when it cannot be
+# recorded, so a full disk cannot turn it into a report every run; a report
+# that fails is taken back, so the next run tries again.
+DISK_SPACE_SLACK_ALERT_STATE_FILE="disk_space_slack_alert.state"
+DISK_FULL_SLACK_ALERT_STATE_FILE="disk_full_slack_alert.state"
+DISK_FULL_SUMMARY_ROW_STATE_FILE="disk_full_summary_row.state"
+DISK_SPACE_SLACK_ALERT_TRIED=""
+
+function hourly_slot_is_due {
+ # Succeeds if the unix time in the state file $1 is an hour or more ago, or if
+ # there is none; a time in the future (the clock was wrong) does not count
+ local now
+ local last
+ now=$(date +%s)
+ last=$(head -n1 "$1" 2>/dev/null | tr -cd '0-9' | cut -c1-12)
+ if [ -n "$last" ] && [ "$last" -le "$now" ] && [ $((now - last)) -lt 3600 ];then
+  return 1
+ fi
+ return 0
+}
+
+function plain_text {
+ # $1 without HTML tags and with & < > escaped, for HTML and for Slack mrkdwn
+ printf '%s' "$1" | sed -e 's/<[^>]*>//g' -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+function record_then_report {
+ # Write the line $2 into the state file $1, then make the report: run the
+ # command $3 and its arguments. If the report fails, the state file gets its
+ # previous line back (or is removed), so the next run tries again. Nothing is
+ # reported if the state cannot be recorded.
+ local state_file="$1"
+ local new_state="$2"
+ local previous
+ shift 2
+ previous=$(head -n1 "$state_file" 2>/dev/null)
+ if ! printf '%s\n' "$new_state" > "$state_file" ;then
+  echo "Low disk space alerts: cannot record '$new_state' in $state_file - not reported now"
+  return 0
+ fi
+ if "$@" ;then
+  return 0
+ fi
+ if [ -n "$previous" ];then
+  printf '%s\n' "$previous" > "$state_file"
+ else
+  rm -f "$state_file"
+ fi
+ return 0
+}
+
+function post_to_slack {
+ # POST the text $1 to SLACK_WEBHOOK_URL_TEAM; succeeds if Slack answered 'ok'.
+ # $2 names the alert in the line printed for the cron log. That line never
+ # contains the webhook URL: it is a secret, and the cron log may be web-visible.
+ local response
+ local curl_exit_code
+ response=$(curl --silent --show-error --max-time 30 -X POST -H 'Content-type: application/json' \
+      --data "$(printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps({"text": sys.stdin.read()}))')" \
+      "$SLACK_WEBHOOK_URL_TEAM" 2>&1)
+ curl_exit_code=$?
+ if [ $curl_exit_code -eq 0 ] && [ "$response" = "ok" ];then
+  echo "$2 Slack alert: sent"
+  return 0
+ fi
+ response="${response//"$SLACK_WEBHOOK_URL_TEAM"/(webhook URL)}"
+ response=$(printf '%s' "$response" | tr -c 'A-Za-z0-9 ._:,;()/=+-' ' ' | tr -s ' ' | cut -c1-200)
+ echo "$2 Slack alert: NOT delivered (curl exit code $curl_exit_code, Slack response: ${response:-none}) - it will be tried again"
+ return 1
+}
+
+function post_disk_space_warning_to_slack {
+ # $1 - the disk space WARNING line, as shown on the summary page.
+ # One try per run: when Slack is down, the many warnings of a run must not
+ # each wait for curl to give up.
+ if [ -z "$SLACK_WEBHOOK_URL_TEAM" ] || [ -n "$DISK_SPACE_SLACK_ALERT_TRIED" ];then
+  return 0
+ fi
+ DISK_SPACE_SLACK_ALERT_TRIED="yes"
+ if hourly_slot_is_due "$DISK_SPACE_SLACK_ALERT_STATE_FILE" ;then
+  record_then_report "$DISK_SPACE_SLACK_ALERT_STATE_FILE" "$(date +%s)" post_to_slack ":warning: $(plain_text "$1")
+Processing log: $URL_OF_DATA_PROCESSING_ROOT/$OUTPUT_PROCESSING_SUMMARY_HTML_NAME" "Low disk space"
+ fi
+}
+
+function disk_full_report_is_due {
+ # Succeeds if $2 (full or resolved) is news for the summary page or Slack,
+ # whose last report the state file $1 keeps: full unless it was the last
+ # report, resolved only right after a full
+ local last
+ last=$(head -n1 "$1" 2>/dev/null | awk '{print $1}')
+ if [ "$2" = "full" ];then
+  [ "$last" != "full" ]
+ else
+  [ "$last" = "full" ]
+ fi
+}
+
+function add_summary_row_not_about_a_field {
+ # Add a row that describes no field to the summary page
+ # OUTPUT_PROCESSING_SUMMARY_HTML_NAME, started if there is none yet:
+ # $1 - the status cell, $2 - the comment. Fails if the row was not written.
+ local coordinate_headers
+ local n
+ local blank_coordinate_cells=""
+ if [ ! -f "$OUTPUT_PROCESSING_SUMMARY_HTML_NAME" ];then
+  make_summary_page_head
+ fi
+ # One empty cell per coordinate column of this page: an earlier header may
+ # list Altitude first or omit one or both
+ mapfile -t coordinate_headers < <(grep -m 1 -oE '<th>(Azimuth|Altitude)\(&deg;\)</th>' "$OUTPUT_PROCESSING_SUMMARY_HTML_NAME" 2>/dev/null)
+ for (( n = 0; n < ${#coordinate_headers[@]}; n++ )) ;do
+  blank_coordinate_cells+="<td></td>"
+ done
+ # LOG LINE: not about a field (the disk is full, or the disk space issue is resolved)
+ echo "<tr><td>&mdash;</td><td>$(date -u '+%d.%m.%Y %H:%M:%S')</td><td>&mdash;</td><td>&nbsp;&nbsp;&mdash;&nbsp;&nbsp;</td><td>$1</td><td></td><td></td>$blank_coordinate_cells<td></td><td></td><td></td><td>$2</td></tr>" >> "$OUTPUT_PROCESSING_SUMMARY_HTML_NAME"
+}
+
+function report_disk_full {
+ # Processing stopped - disk full, and resolved (see the comment above
+ # DISK_SPACE_SLACK_ALERT_STATE_FILE); run once, before the camera loop
+ local check_output
+ local check_exit_code
+ local message
+ local new_state
+ local status_cell
+ local comment
+ local slack_text
+ local slack_name
+ # Without the upload CGI and its uploads directory there is nothing to refuse
+ if [ ! -f "$SCRIPTDIR/upload.py3" ] || [ ! -d "$SCRIPTDIR/uploads" ];then
+  return 0
+ fi
+ check_output=$(cd "$SCRIPTDIR" && python3 -B upload.py3 --check-disk-space "$(readlink -f uploads)" 2>/dev/null)
+ check_exit_code=$?
+ message="${check_output%%$'\n'*}"
+ case "$check_exit_code:$message" in
+  "2:ERROR: "*"out of disk space"*)
+   new_state="full"
+   ;;
+  "0:"?*|"1:WARNING: "*)
+   new_state="resolved"
+   ;;
+  *)
+   echo "WARNING: the disk full check 'upload.py3 --check-disk-space' failed (exit code $check_exit_code)"
+   return 0
+   ;;
+ esac
+ # The summary page of this half-night, named as in the camera loop below
+ DAY=$(date +%Y%m%d)
+ HOUR=$(date +%H)
+ EVENING_OR_MORNING="evening"
+ if [ $HOUR -lt 17 ];then
+  EVENING_OR_MORNING="morning"
+ fi
+ OUTPUT_PROCESSING_SUMMARY_HTML_NAME="${DAY}_${EVENING_OR_MORNING}_summary.html"
+ if [ "$new_state" = "full" ];then
+  message=$(plain_text "$message")
+  status_cell="<span class='status-error'>DISK FULL</span>"
+  comment="Processing stopped - disk full: $message - new uploads are refused until disk space is freed"
+  slack_text=":rotating_light: *Processing stopped - disk full*: $message - new uploads are refused until disk space is freed."
+  slack_name="Disk full"
+ else
+  # The check prints no level word when there is enough space, and WARNING
+  # when the disk is still low
+  case "$message" in
+   "WARNING: "*)
+    ;;
+   *)
+    message="INFO: $message"
+    ;;
+  esac
+  message=$(plain_text "$message")
+  status_cell="<span class='status-ok'>RESOLVED</span>"
+  comment="Disk space issue resolved - processing can restart: $message - new uploads are accepted again"
+  slack_text=":white_check_mark: *Disk space issue resolved - processing can restart*: $message - new uploads are accepted again."
+  slack_name="Disk space resolved"
+ fi
+ if disk_full_report_is_due "$DISK_FULL_SUMMARY_ROW_STATE_FILE" "$new_state" ;then
+  record_then_report "$DISK_FULL_SUMMARY_ROW_STATE_FILE" "$new_state $(date +%s)" add_summary_row_not_about_a_field "$status_cell" "$comment"
+ fi
+ if [ -n "$SLACK_WEBHOOK_URL_TEAM" ] && disk_full_report_is_due "$DISK_FULL_SLACK_ALERT_STATE_FILE" "$new_state" ;then
+  record_then_report "$DISK_FULL_SLACK_ALERT_STATE_FILE" "$new_state $(date +%s)" post_to_slack "$slack_text
+Processing log: $URL_OF_DATA_PROCESSING_ROOT/$OUTPUT_PROCESSING_SUMMARY_HTML_NAME" "$slack_name"
+ fi
+}
+
+function make_summary_page_head {
+ # Start the summary page OUTPUT_PROCESSING_SUMMARY_HTML_NAME (the page head
+ # and the table header) and list it in index.html
+ # make head, including the LOG LINE
+ echo "<!DOCTYPE html>
+<html>
+<head>
+<meta name='viewport' content='width=device-width, initial-scale=1.0'>
+
+<script type='text/javascript'>
+(function() {
+    var savedTheme = localStorage.getItem('pageTheme');
+    if (savedTheme === 'dark-theme') {
+        document.write('<style>body{background-color:#121212;color:#d0d0d0;}</style>');
+    } else {
+        document.write('<style>body{background-color:#ffffff;color:#000000;}</style>');
+    }
+})();
+</script>
+
+<style>
+  body {
+    font-family: monospace;
+    font-size: 12px;
+    margin: 8px;
+  }
+
+  body.light-theme {
+    background-color: #ffffff;
+    color: #000000;
+  }
+
+  body.light-theme a { color: #0000ee; }
+  body.light-theme a:visited { color: #551a8b; }
+
+  body.dark-theme {
+    background-color: #121212;
+    color: #d0d0d0;
+  }
+
+  body.dark-theme a { color: #7aa2f7; }
+  body.dark-theme a:visited { color: #5c7fa3; }
+
+  body.dark-theme th {
+    color: #ffffff;
+  }
+
+  .main th, .main td {
+    text-align: center;
+  }
+
+  .status-ok { color: #00cc00; }
+  body.dark-theme .status-ok { color: #66ff66; }
+
+  .status-error { color: #FF0033; }
+
+  .field-name { color: teal; }
+  body.dark-theme .field-name { color: #4db8b8; }
+
+  .disk-warning { color: red; }
+  body.dark-theme .disk-warning { color: #ff6666; }
+
+  .floating-btn {
+    position: fixed;
+    top: 5vh;
+    background-color: #007bff;
+    color: white;
+    border: none;
+    border-radius: 5px;
+    padding: 10px 20px;
+    font-size: 16px;
+    cursor: pointer;
+    z-index: 1000;
+    box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
+  }
+
+  .floating-btn:hover { background-color: #0056b3; }
+
+  #theme-btn {
+    right: 20px;
+    top: 5vh;
+  }
+
+  body.dark-theme .floating-btn {
+    background-color: #2d6cdf;
+    color: #ffffff;
+  }
+
+  body.dark-theme .floating-btn:hover {
+    background-color: #1f56b5;
+  }
+</style>
+
+<script type='text/javascript'>
+function toggleTheme() {
+    var body = document.body;
+    var themeButton = document.getElementById(\"theme-btn\");
+
+    if (body.classList.contains(\"dark-theme\")) {
+        body.classList.remove(\"dark-theme\");
+        body.classList.add(\"light-theme\");
+        themeButton.textContent = \"Dark theme\";
+        localStorage.setItem(\"pageTheme\", \"light-theme\");
+    } else {
+        body.classList.remove(\"light-theme\");
+        body.classList.add(\"dark-theme\");
+        themeButton.textContent = \"Light theme\";
+        localStorage.setItem(\"pageTheme\", \"dark-theme\");
+    }
+}
+
+document.addEventListener(\"DOMContentLoaded\", function() {
+    var savedTheme = localStorage.getItem(\"pageTheme\");
+    var themeButton = document.getElementById(\"theme-btn\");
+
+    if (savedTheme === \"dark-theme\") {
+        document.body.classList.add(\"dark-theme\");
+        themeButton.textContent = \"Light theme\";
+    } else {
+        document.body.classList.add(\"light-theme\");
+        themeButton.textContent = \"Dark theme\";
+    }
+});
+</script>
+
+</head>
+<body>
+<button id='theme-btn' class='floating-btn' onclick='toggleTheme()'>Dark theme</button>
+
+<table align='center' width='100%' border='0' class='main'>
+<tr><th>Camera</th><th>Obs.Time(UTC)</th><th>Field</th><th>Preview</th><th>Status</th><th>Log</th><th>Pointing.Offset(&deg;)</th><th>Azimuth(&deg;)</th><th>Altitude(&deg;)</th><th>mag.lim.</th><th>FWHM(pix)</th><th>Candidates(new/total)</th><th>Comments</th></tr>" > "$OUTPUT_PROCESSING_SUMMARY_HTML_NAME"
+#<tr><th>Camera</th><th>Obs.Time(UTC)</th><th>Field</th><th>&nbsp;&nbsp;&mdash;&nbsp;&nbsp;</th><th>Status</th><th>Log</th><th>Pointing.Offset(&deg;)</th><th>mag.lim.</th><th>Candidates(new/total)</th><th>Comments</th></tr>" > "$OUTPUT_PROCESSING_SUMMARY_HTML_NAME"
+
+ # Add this summary file to the list
+ SUMMARY_FILE_NAME_FOR_THE_TABLE=$(basename $OUTPUT_PROCESSING_SUMMARY_HTML_NAME .html)
+ SUMMARY_FILE_NAME_FOR_THE_TABLE="${SUMMARY_FILE_NAME_FOR_THE_TABLE//_/ }"
+ echo "<tr><td><span class='summary-link'><a href='$OUTPUT_PROCESSING_SUMMARY_HTML_NAME' target='_blank'>$SUMMARY_FILE_NAME_FOR_THE_TABLE</a></span></td></tr>" >> index.html
+}
 
 # This script creates a lock file at $DATA_PROCESSING_ROOT/combine_reports.lock and writes its own process ID into that file.
 # If another instance of the script runs, it checks the lock file, and if it exists,
@@ -188,6 +535,9 @@ fi
 #trap "rm -f ${LOCKFILE}; exit" INT TERM EXIT
 trap 'rm -f "${LOCKFILE}"; exit' INT TERM EXIT
 echo $$ > "${LOCKFILE}"
+
+# Processing stopped - disk full: the summary page row and the Slack alert
+report_disk_full
 
 # loop through the cameras
 # (roof_closed_report_camera in roof_closed_alert.sh has the same list - keep the two in step)
@@ -504,141 +854,7 @@ fi
 
 # Summary file
 if [ ! -f "$OUTPUT_PROCESSING_SUMMARY_HTML_NAME" ];then
- # make head, including the LOG LINE
- echo "<!DOCTYPE html>
-<html>
-<head>
-<meta name='viewport' content='width=device-width, initial-scale=1.0'>
-
-<script type='text/javascript'>
-(function() {
-    var savedTheme = localStorage.getItem('pageTheme');
-    if (savedTheme === 'dark-theme') {
-        document.write('<style>body{background-color:#121212;color:#d0d0d0;}</style>');
-    } else {
-        document.write('<style>body{background-color:#ffffff;color:#000000;}</style>');
-    }
-})();
-</script>
-
-<style>
-  body {
-    font-family: monospace;
-    font-size: 12px;
-    margin: 8px;
-  }
-
-  body.light-theme {
-    background-color: #ffffff;
-    color: #000000;
-  }
-
-  body.light-theme a { color: #0000ee; }
-  body.light-theme a:visited { color: #551a8b; }
-
-  body.dark-theme {
-    background-color: #121212;
-    color: #d0d0d0;
-  }
-
-  body.dark-theme a { color: #7aa2f7; }
-  body.dark-theme a:visited { color: #5c7fa3; }
-
-  body.dark-theme th {
-    color: #ffffff;
-  }
-
-  .main th, .main td {
-    text-align: center;
-  }
-
-  .status-ok { color: #00cc00; }
-  body.dark-theme .status-ok { color: #66ff66; }
-
-  .status-error { color: #FF0033; }
-
-  .field-name { color: teal; }
-  body.dark-theme .field-name { color: #4db8b8; }
-
-  .disk-warning { color: red; }
-  body.dark-theme .disk-warning { color: #ff6666; }
-
-  .floating-btn {
-    position: fixed;
-    top: 5vh;
-    background-color: #007bff;
-    color: white;
-    border: none;
-    border-radius: 5px;
-    padding: 10px 20px;
-    font-size: 16px;
-    cursor: pointer;
-    z-index: 1000;
-    box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
-  }
-
-  .floating-btn:hover { background-color: #0056b3; }
-
-  #theme-btn {
-    right: 20px;
-    top: 5vh;
-  }
-
-  body.dark-theme .floating-btn {
-    background-color: #2d6cdf;
-    color: #ffffff;
-  }
-
-  body.dark-theme .floating-btn:hover {
-    background-color: #1f56b5;
-  }
-</style>
-
-<script type='text/javascript'>
-function toggleTheme() {
-    var body = document.body;
-    var themeButton = document.getElementById(\"theme-btn\");
-
-    if (body.classList.contains(\"dark-theme\")) {
-        body.classList.remove(\"dark-theme\");
-        body.classList.add(\"light-theme\");
-        themeButton.textContent = \"Dark theme\";
-        localStorage.setItem(\"pageTheme\", \"light-theme\");
-    } else {
-        body.classList.remove(\"light-theme\");
-        body.classList.add(\"dark-theme\");
-        themeButton.textContent = \"Light theme\";
-        localStorage.setItem(\"pageTheme\", \"dark-theme\");
-    }
-}
-
-document.addEventListener(\"DOMContentLoaded\", function() {
-    var savedTheme = localStorage.getItem(\"pageTheme\");
-    var themeButton = document.getElementById(\"theme-btn\");
-
-    if (savedTheme === \"dark-theme\") {
-        document.body.classList.add(\"dark-theme\");
-        themeButton.textContent = \"Light theme\";
-    } else {
-        document.body.classList.add(\"light-theme\");
-        themeButton.textContent = \"Dark theme\";
-    }
-});
-</script>
-
-</head>
-<body>
-<button id='theme-btn' class='floating-btn' onclick='toggleTheme()'>Dark theme</button>
-
-<table align='center' width='100%' border='0' class='main'>
-<tr><th>Camera</th><th>Obs.Time(UTC)</th><th>Field</th><th>Preview</th><th>Status</th><th>Log</th><th>Pointing.Offset(&deg;)</th><th>Azimuth(&deg;)</th><th>Altitude(&deg;)</th><th>mag.lim.</th><th>FWHM(pix)</th><th>Candidates(new/total)</th><th>Comments</th></tr>" > "$OUTPUT_PROCESSING_SUMMARY_HTML_NAME"
-#<tr><th>Camera</th><th>Obs.Time(UTC)</th><th>Field</th><th>&nbsp;&nbsp;&mdash;&nbsp;&nbsp;</th><th>Status</th><th>Log</th><th>Pointing.Offset(&deg;)</th><th>mag.lim.</th><th>Candidates(new/total)</th><th>Comments</th></tr>" > "$OUTPUT_PROCESSING_SUMMARY_HTML_NAME"
-
- # Add this summary file to the list
- SUMMARY_FILE_NAME_FOR_THE_TABLE=$(basename $OUTPUT_PROCESSING_SUMMARY_HTML_NAME .html)
- SUMMARY_FILE_NAME_FOR_THE_TABLE="${SUMMARY_FILE_NAME_FOR_THE_TABLE//_/ }"
- echo "<tr><td><span class='summary-link'><a href='$OUTPUT_PROCESSING_SUMMARY_HTML_NAME' target='_blank'>$SUMMARY_FILE_NAME_FOR_THE_TABLE</a></span></td></tr>" >> index.html
-
+ make_summary_page_head
 fi
 
 # Use the page's column order when appending rows after a mid-night update.
@@ -863,6 +1079,7 @@ its candidates appear there. Please have a look at the individual-field report."
     WARNING_MSG=$(grep 'WARNING' "$INPUT_DIR/index.html" | grep -v 'replace_file_with_symlink_if_filename_contains_white_spaces' | tail -n1)
     if [ -n "$DISK_SPACE_WARNING_MSG" ];then
      WARNING_MSG="<span class='disk-warning'>$DISK_SPACE_WARNING_MSG</span>"
+     post_disk_space_warning_to_slack "$DISK_SPACE_WARNING_MSG"
     elif [ -z "$WARNING_MSG" ];then
      # Special check for corrupted index.html: 'Processing complete!' is there but not 'List of TOCP transients'
      if ! grep --quiet -e 'List of TOCP transients' -e 'Truncated list of TOCP transients' "$INPUT_DIR/index.html" ;then

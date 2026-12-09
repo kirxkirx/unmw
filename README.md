@@ -687,9 +687,13 @@ All notifications are optional. They go to a form-to-email relay
 (`CURL_USERNAME_URL_TO_EMAIL_TEAM`, `CURL_USERNAME_URL_TO_EMAIL_KIRX`) and to a
 Slack incoming webhook (`SLACK_WEBHOOK_URL_TEAM`) set in `local_config.sh` (see
 the "Notification hooks" block of `local_config.sh_example`); nothing is sent
-while they are unset. `autoprocess.sh` sends nothing for a test upload (an
-archive name containing `test`, `Test` or `TEST`), and `combine_reports.sh`
-leaves results directories with `_test` in the name out of its lists.
+while they are unset. They must be `export`ed: `autoprocess.sh` is started by
+`wrapper.sh` as a separate process and sees only exported variables (without
+`export` its alerts are not sent, while those of `combine_reports.sh`, which
+sources `local_config.sh` itself, still are). `autoprocess.sh` sends nothing
+for a test upload (an archive name containing `test`, `Test` or `TEST`), and
+`combine_reports.sh` leaves results directories with `_test` in the name out of
+its lists.
 
 - **New candidates list** (`combine_reports.sh`): an e-mail to the team and a
   Slack message when the first combined list of a camera for the half-night is
@@ -724,6 +728,40 @@ leaves results directories with `_test` in the name out of its lists.
   next closed-roof run of the camera. The summary page shows such a run as
   ROOF CLOSED. VaST's closed-roof check and its settings are described next to
   the alert settings in `local_config.sh_example`.
+- **Low disk space** (`combine_reports.sh`): a Slack message when the
+  processing log of a field has VaST's disk space warning (free space below
+  `WARN_ON_LOW_DISK_SPACE_SOFTLIMIT_KB`, default 100 GB), the line shown in red
+  on the summary page, followed by a link to that page, e.g. `:warning: WARNING:
+  server tau is low on disk space, only 81242 MB free at .` and `Processing log:
+  <summary page URL>`. All the cameras share the disk, so the server gets at most
+  one such message per hour. The time of the last delivered message is kept in
+  `DATA_PROCESSING_ROOT/disk_space_slack_alert.state`; a failed POST (curl
+  gives up after 30 s) is not counted, so a later warning tries again, once per
+  run of `combine_reports.sh`.
+- **Processing stopped - disk full** (`combine_reports.sh`, `upload.py3`): below
+  the hard limit (`WARN_ON_LOW_DISK_SPACE_HARDLIMIT_KB`, default 5 GB, or when
+  btrfs metadata is exhausted) `upload.py3` refuses every new upload, so no run
+  starts and nothing reaches the processing logs. Each run of
+  `combine_reports.sh` asks `upload.py3 --check-disk-space` whether it would
+  refuse an upload now (the same check, limits and message), and reports the
+  changes, day or night: when uploads start being refused, a DISK FULL row,
+  which describes no field, on the summary page of the half-night (the page is
+  started if there is none yet), and a Slack message like
+  `:rotating_light: *Processing stopped - disk full*: ERROR: server tau is out
+  of disk space, only 0 MB free at /data_ssd/NMW-TexasTech/workdir - new
+  uploads are refused until disk space is freed.`; when they are accepted
+  again, a RESOLVED row and a message like `:white_check_mark: *Disk space issue
+  resolved - processing can restart*: INFO: server tau has sufficient free disk
+  space available: 152340 MB at /data_ssd/NMW-TexasTech/workdir - new uploads
+  are accepted again.` (WARNING instead of INFO while the disk is still below
+  the soft limit). The Slack messages link the summary page. Each is reported
+  once: the summary page and Slack each remember what they were told last, in
+  `DATA_PROCESSING_ROOT/disk_full_summary_row.state` and
+  `disk_full_slack_alert.state`, so DISK FULL is not repeated while it was the
+  last report, and RESOLVED only follows a reported DISK FULL. A report is
+  recorded before it is made, so nothing is reported when even that small file
+  cannot be written; a report that fails (Slack unreachable, summary page not
+  writable) is taken back and tried again in the next run.
 - **Bright candidate** (`autoprocess.sh`): an e-mail to
   `CURL_USERNAME_URL_TO_EMAIL_KIRX` for a new candidate brighter than magnitude
   9.5 that is not found in the catalogs.
@@ -816,7 +854,8 @@ private-file denials, body limits and non-executable uploads. Identical image
 uploads and retries after failure remain permitted; distinct exposure filenames
 from the same field/night are processed independently. Queue/worker, coordinate
 CGI and fastplot tests use private storage and stub external scientific tools.
-The notification tests (`tests/test_roof_closed_alert.py`) run `autoprocess.sh`
+The notification tests (`tests/test_roof_closed_alert.py`,
+`tests/test_disk_space_slack_alert.py`) run `autoprocess.sh`
 and `combine_reports.sh` with a stand-in VaST factory, put a fake `curl` first in
 `PATH` and point `SLACK_WEBHOOK_URL_TEAM` at a loopback dummy, so they cannot
 post to Slack even outside the CI network namespace; do the same in any new
