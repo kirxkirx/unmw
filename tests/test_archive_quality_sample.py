@@ -2,6 +2,7 @@ import csv
 import fcntl
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -70,6 +71,35 @@ def operation(command, sample, *args, check=True):
 def table(path):
     with path.open() as stream:
         return list(csv.DictReader(stream, delimiter="\t"))
+
+
+def test_reviewers_use_config_beside_scripts_from_another_directory(tmp_path, sample_fixture, monkeypatch):
+    workdir, _, add = sample_fixture
+    frame = add("cloud", "REVIEW", "sky_structure", location="frame_quality/review/sky_structure")
+    sample = tmp_path / "sample"
+    make(sample_fixture, sample)
+
+    install = tmp_path / "installed unmw"
+    install.mkdir()
+    for name in ("archive_quality_sample.py", "review_archive_frames.py", "nmw_coord_lib.py"):
+        shutil.copyfile(SCRIPT.parent / name, install / name)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "local_config.sh").write_text("exit 1\n")
+    viewer = install / "site data" / "vast" / "pgfv"
+    viewer.parent.mkdir(parents=True)
+    viewer.write_text('#!/bin/sh\n[ "$1" = -- ] && [ -f "$2" ] || exit 1\nexit 150\n')
+    viewer.chmod(0o755)
+    (install / "local_config.sh").write_text(
+        'echo "Loading site config"\n'
+        'DATA_PROCESSING_ROOT="site data"\n'
+        'VAST_REFERENCE_COPY="$DATA_PROCESSING_ROOT/vast"\n'
+    )
+
+    subprocess.run([sys.executable, install / SCRIPT.name, "review", "--sample", sample], check=True)
+    assert [row["label"] for row in table(sample / "results.tsv")] == ["bad"]
+    subprocess.run([sys.executable, install / "review_archive_frames.py", "--workdir", workdir,
+                    "review", "--pass", "primary"], check=True)
+    assert (frame.parent / "bad" / frame.name).is_file()
 
 
 def test_make_respects_strata_prior_samples_and_uploads(tmp_path, sample_fixture):

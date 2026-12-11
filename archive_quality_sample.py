@@ -20,7 +20,7 @@ import tempfile
 
 from review_archive_frames import (
     ArchiveError, FRAME_EXTENSIONS, FRAME_GLOB, archive_lock, filename_component, is_frame, is_frame_name,
-    measurement_rows, quality_paths, timestamp,
+    configured_pgfv, measurement_rows, quality_paths, timestamp,
 )
 
 
@@ -417,6 +417,8 @@ def review_sample(sample, key, actions, labels, viewer):
     workdir = sample_workdir(sample)
     pending = [row for row in key if row["sample_id"] not in labels]
     print(f"{len(pending)} pending frames. X marks good. Q marks bad. Ctrl+C pauses.", flush=True)
+    if pending and viewer is None:
+        viewer = configured_pgfv()
     for row in pending:
         identifier = row["sample_id"]
         image = sample / "frames" / (identifier + ".fits")
@@ -518,7 +520,9 @@ def main():
     ):
         operation = commands.add_parser(command, help=description)
         operation.add_argument("--sample", type=Path, required=True)
-    commands.choices["review"].add_argument("--viewer", default=Path.home() / "vast_test/vast/pgfv", type=Path)
+    commands.choices["review"].add_argument(
+        "--viewer", help="pgfv executable (default: VAST_REFERENCE_COPY/pgfv from local_config.sh)"
+    )
     commands.choices["undo"].add_argument("sample_id", nargs="?")
     commands.choices["export"].add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

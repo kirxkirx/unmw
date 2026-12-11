@@ -17,6 +17,8 @@ import sys
 import tempfile
 from typing import NamedTuple
 
+from nmw_coord_lib import read_config_vars
+
 
 MIN_ELEVATION_DEG = 15.0
 MIN_MOON_SEPARATION_DEG = 30.0
@@ -465,6 +467,18 @@ def undo_decision(archive, quality, frame):
     change_decision(quality, "undo", current, original, previous)
 
 
+def configured_pgfv():
+    config_dir = Path(__file__).resolve().parent
+    config = config_dir / "local_config.sh"
+    vast_dir = read_config_vars("VAST_REFERENCE_COPY", config_dir=config_dir)["VAST_REFERENCE_COPY"]
+    if not vast_dir:
+        raise ArchiveError(f"Cannot read VAST_REFERENCE_COPY from {config}. Set it there or pass --viewer.")
+    viewer = config_dir / vast_dir / "pgfv"
+    if not viewer.is_file() or not os.access(viewer, os.X_OK):
+        raise ArchiveError(f"Cannot execute {viewer}. Check VAST_REFERENCE_COPY in {config} or pass --viewer.")
+    return viewer
+
+
 def review_context(archive, quality):
     reports = sorted(quality.glob("verdicts_*.tsv"))
     if not reports:
@@ -499,6 +513,8 @@ def review(archive, quality, viewer, reason, with_context=False, review_pass="al
     index = MeasurementIndex(quality)
     details, paths = review_context(archive, quality) if with_context else ({}, {})
     print(f"{len(images)} pending frames. In pgfv, X marks good and Q marks bad. Ctrl+C stops.", flush=True)
+    if images and viewer is None:
+        viewer = configured_pgfv()
     for image in images:
         if not is_frame(image):
             continue
@@ -531,7 +547,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     view = commands.add_parser("review", help="open pending REVIEW frames in pgfv")
     view.add_argument("reason", nargs="?")
-    view.add_argument("--viewer", default=str(Path.home() / "vast_test/vast/pgfv"))
+    view.add_argument("--viewer", help="pgfv executable (default: VAST_REFERENCE_COPY/pgfv from local_config.sh)")
     view.add_argument("--with-context", action="store_true", help="open available comparison frames before the target")
     view.add_argument("--pass", dest="review_pass", choices=("all", "primary", "followup"), default="all")
     commands.add_parser("undo", help="undo the most recent review decision").add_argument("frame", nargs="?")

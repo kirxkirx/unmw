@@ -608,9 +608,13 @@ human cloud decision stay in review when the automatic verdict improves.
 Former automatic rejects that now qualify for another look also require
 a human decision. Visual bad files and their labels remain available.
 
-Review in a graphical terminal as the observer (on tau, `kirx`). X accepts
-the displayed target and Q rejects it. Ctrl+C pauses the session. The next
-run resumes with the remaining frames. Milky Way structure and uniform
+Run visual review as the user who owns the graphical session and can write to
+`frame_quality`. On tau, open a terminal on the `kirx` VNC desktop.
+The queue and blind-sample reviewers use `pgfv` from
+`VAST_REFERENCE_COPY` in the installed unmw `local_config.sh`. A reviewer
+without read access to that file can pass `--viewer /path/to/pgfv`.
+X accepts the displayed target and Q rejects it. Ctrl+C pauses the session.
+The next run resumes with the remaining frames. Milky Way structure and uniform
 attenuation can be acceptable. Look for patchy extinction or stellar losses
 that vary across the field. The `--with-context` option opens available
 comparison images first. X or Q closes a comparison without recording a

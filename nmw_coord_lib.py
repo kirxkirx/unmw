@@ -323,17 +323,18 @@ def parse_coordinates(raw):
 
 # ---------- config loading ----------
 
-def read_config_vars(*var_names):
+def read_config_vars(*var_names, config_dir=None):
     """Source local_config.sh in bash and return a dict of variable values.
 
     Values that contain shell expansion (e.g. URL_OF_DATA_PROCESSING_ROOT
     referencing $UNMW_FREE_PORT) require real bash sourcing rather than
     a Python-side parser.
 
+    Look in config_dir when supplied, or the current directory otherwise.
     Missing variables come back as empty strings.
     """
     sep = '\x1f'  # ASCII Unit Separator: cannot legitimately appear in values
-    parts = ['source ./local_config.sh']
+    parts = ['source ./local_config.sh >/dev/null']
     for name in var_names:
         # ${name-} expands to "" when name is unset, with no warning.
         parts.append('printf "%s{sep}" "${{{name}-}}"'.format(name=name, sep=sep))
@@ -341,7 +342,7 @@ def read_config_vars(*var_names):
     try:
         result = subprocess.run(
             ['bash', '-c', cmd],
-            capture_output=True, text=True, timeout=10
+            cwd=config_dir, capture_output=True, text=True, timeout=10
         )
     except (subprocess.TimeoutExpired, OSError):
         return {n: '' for n in var_names}
