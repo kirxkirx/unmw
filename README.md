@@ -109,6 +109,34 @@ expires; both fixes only govern responses served from the change onward.
 After editing the vhost, `apachectl configtest && apachectl -k graceful`
 (or `/etc/init.d/apache2 reload` on OpenRC) applies the new headers.
 
+## Source monitoring: image inspection and publication filters
+
+On a monitored source's page each image name links to the inspection CGI
+`monitoring_inspect.py`, which shows the measurement on its image with the
+photometric aperture drawn, says why the point is published or excluded, and
+steps to the previous and next measurement. The source pages are static files
+under `/unmw/uploads/`, so the link is the absolute
+`/cgi-bin/unmw/monitoring_inspect.py`; set `MONITORING_INSPECT_URL` in
+`local_config.sh` when the CGIs are served elsewhere (`no` removes the links).
+No vhost change is needed: the script runs like the other CGIs in this
+directory. Only images still on disk get a link (the CGI finds them in
+`IMAGE_ARCHIVE_DIR`, or through `transient_search_verdicts.txt` in their
+upload directory, wherever it has been sorted to); measurements made before
+December 2026 have no recorded aperture, so their image is shown without it.
+
+Per-source publication filters, for a blended source like BL Lac:
+
+````
+./monitoring_update.py --set-filter "BL Lac" aperture-limit 5.5     # pixels
+./monitoring_update.py --set-filter "BL Lac" exclude-camera TTUQ2b1x1
+./monitoring_update.py --set-filter "BL Lac" exclude-field Cyg-07-Q2b1x1
+./monitoring_update.py --clear-filter "BL Lac" aperture-limit
+````
+
+Measurements made with a larger aperture, or from an excluded camera or
+field, move from the lightcurve and the AAVSO file to the excluded table. See
+`source_monitoring_design.md` (section 6.7) and `monitoring_update.py --help`.
+
 ***Don't forget to add new camera name to combine_reports.sh (and to the same list in roof_closed_alert.sh)***
 
 # draft installation instructions
