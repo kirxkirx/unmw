@@ -77,7 +77,22 @@ and the measurement ledger are all plain ASCII.
 13. An image excluded by hand is excluded for EVERY monitored source on it,
     and the decision is kept, so a source added later that falls on the
     image gets it excluded too (2026-10-05, user request). There is no
-    per-source exclusion any more (section 6.6).
+    per-source exclusion of a FRAME any more (section 6.6). (2026-12-10:
+    the per-source publication filters of section 6.7 are rules of one
+    source - a camera or field it is blended or vignetted on, a largest
+    usable aperture - not verdicts on frames, and do not change this.)
+14. (2026-12-10, user request, for blended sources like BL Lac) Every new
+    measurement records its geometry - the aperture diameter and the
+    aperture centre, in pixels - and a source may get an aperture-diameter
+    limit in pixels: ANY measurement made with a larger aperture is
+    rejected, detection or upper limit alike, because the aperture then
+    takes in light from the blended neighbour. Measurements made before the
+    geometry was recorded stay published (aperture unknown). A source may
+    also exclude whole cameras or fields (section 6.7).
+15. (2026-12-10, user request) The image of a lightcurve point can be
+    inspected with the measurement aperture overlaid, through an on-demand
+    CGI linked from the image name on the source page; the lightcurve data
+    stay plain files. Images no longer on disk get no link (section 6.8).
 
 ## 3. Master list format
 
@@ -137,6 +152,8 @@ uploads/monitoring/index.html                central page (derived)
 uploads/monitoring/<source_id>/
     measured_images.txt                      the measurement ledger (the ONLY primary data)
     backfill_done                            empty marker file (initial backfill completed)
+    detection_threshold.txt                  optional manual detection threshold (--set-detection-threshold)
+    publication_filters.txt                  optional publication filters (section 6.7)
     lightcurve.dat                           derived: JD mag err camera
     upperlimits.dat                          derived: JD limit_mag camera
     lightcurve_aavso.txt                     derived: AAVSO Extended incl. fainter-thans
@@ -174,14 +191,21 @@ for tens of sources), which cannot go stale when the reference set changes.
 `measured_images.txt` — the append-only ledger, one line per measured image:
 
 ```
-# image_basename JD mag err status camera
+# image_basename JD mag err status camera [aperture_pix x_pix y_pix]
 wcs_fd_068_2024-10-30_16-24-33_002.fts 2460614.18507 12.3450 0.0210 detection STL-11000M
 wcs_fd_068_2024-10-30_16-25-26_003.fts 2460614.18571 17.5000 99.0000 upperlimit STL-11000M
 wcs_068_2022-8-29_19-6-38_001.fts 2459821.29123 99.0000 99.0000 edge STL-11000M
+wcs_fd_Cyg-07-Q2b1x1_2026-12-09_21-42-40_20.00sec_-4.90C_LIGHT_0165.fits 2461384.65475157 12.8267 0.0292 detection TTUQ2b1x1 5.0 3292.406 575.554
 ```
 
 An upper limit carries its limiting magnitude and the error 99.0000; a row
-without a measured value carries 99.0000 99.0000.
+without a measured value carries 99.0000 99.0000. Since 2026-12-10 a row of
+an actual measurement carries three more columns, the geometry of the
+measurement: the aperture diameter and the aperture centre (x, y) in pixels
+of the measured frame (`na` for a value that is not known); rows written
+before - and the rows of images recorded without measuring them - keep six
+columns, which every reader accepts. A row that replaces a `run_error` row
+replaces its geometry too.
 
 - The ledger records EVERY attempted image (including excluded statuses) so
   an image is never re-measured: dedup key = image basename with a trailing
@@ -428,7 +452,12 @@ dedup them anyway):
    `report_transient.sh` does.
 3. Append the results to an ASCII hand-off file next to the report:
    `monitoring_raw_measurements.txt`, one line per (source, image):
-   `source_id image_basename JD mag err status camera`.
+   `source_id image_basename JD mag err status camera`; since 2026-12-10 a
+   measured row adds `aperture_pix x_pix y_pix` - the aperture the factory
+   used for the image (`MONITORING_AP`, `na` when it is not a plain number)
+   and the pixel position from the list-mode output. The ingest reads the
+   first seven fields as before and records the three extra ones when
+   present, so old factories and old ingests mix freely.
    Off-frame positions yield `edge` rows (recorded in the ledger so they are
    never retried, published nowhere). The forced photometry runs with
    `FORCED_PHOTOMETRY_FRAME_CHECKS=yes`, so its rows may carry `bad_wcs` or
@@ -484,7 +513,10 @@ case the same image is measured twice, stored once).
   JD, the `lightcurve.png` plot, links to `lightcurve.dat`, `upperlimits.dat`,
   `lightcurve_aavso.txt`, and a table of ALL published measurements (newest
   first) whose FIRST column is the ATel-style UTC calendar date, then JD, mag,
-  err, status, camera, image. Calendar dates are produced by
+  err, status, camera, aper (the aperture diameter in pixels, `-` when not
+  recorded), image. The image name links to the inspection CGI (section
+  6.8) when the image can still be found; every row has an anchor the CGI
+  links back to. Calendar dates are produced by
   `util/get_image_date <JD>` (parsing its `ATel style` output line) so they
   match the rest of VaST; the JD->date conversion is memoized per process run.
   Rebuilt atomically.
@@ -637,6 +669,98 @@ which no longer exists).
   points removes those points from the local products; the robot then
   reports them as rows to delete by hand in WebObs.
 
+### 6.7 Per-source publication filters (2026-12-10)
+
+`publication_filters.txt` in the source's registry directory, machine-local
+like `detection_threshold.txt` (both depend on this machine's cameras), one
+rule per line after a comment header:
+
+```
+# publication filters of this monitored source, one rule per line
+# (managed with monitoring_update.py --set-filter / --clear-filter):
+#   aperture_limit <pix> | exclude_camera <camera> | exclude_field <field>
+aperture_limit 5.5
+exclude_camera TTUQ2b1x1
+exclude_field Cyg-07-Q1b1x1
+```
+
+`aperture_limit` is in pixels (a measurement with a larger aperture diameter
+is not published), `exclude_camera` takes a `CAMERA_SETTINGS` value and
+`exclude_field` a field name as in the image names. Comments are whole lines
+only; the limit is written in a form that reads back as exactly the number
+given. A file that exists but is empty, or holds any other line, is refused
+(see below).
+
+- Managed with `monitoring_update.py --set-filter <source> aperture-limit
+  <pix> | exclude-camera <camera> | exclude-field <field>` and
+  `--clear-filter <source> aperture-limit | exclude-camera <camera> |
+  exclude-field <field>` (global lock; the file is written atomically under
+  the source lock; a camera or field must occur in the source's ledger when
+  it is excluded). Clearing the last rule leaves the header-only file, so an
+  interrupted clear still makes the products stale (`products_stale`).
+- Applied when the products are rebuilt (`published_rows`), after the
+  classification of the ledger rows (hand, cloud, run_error and the
+  refusals keep their reasons) and BEFORE the within-visit check, so a
+  held-back measurement neither spoils nor vouches for the other frames of
+  its visit; the detection threshold still comes last. Precedence: camera,
+  field, aperture. Reasons `camera_excluded`, `field_excluded`,
+  `aperture_too_large`; the measured values are kept, so the change is
+  retroactive and fully reversible. A measurement measured with exactly the
+  limit, or whose aperture was not recorded, passes the limit; the source
+  page says how many published points could not be checked.
+- Every AAVSO record a change withdraws or newly publishes is logged
+  (`rebuild_and_report`, the comparison includes the band).
+- A filters file that exists but cannot be read or parsed stops the rebuild
+  of that source (logged, products left as they are; its central-page
+  counts show `?`): publishing with the filters silently ignored would put
+  the filtered points back in the AAVSO file.
+
+### 6.8 Image inspection CGI (2026-12-10)
+
+`monitoring_inspect.py?source=<source_id>&image=<ledger image name>` (the
+pages link `/cgi-bin/unmw/monitoring_inspect.py`, absolute because the
+pages are static files under `/unmw/uploads/` while the CGIs run under
+`/cgi-bin/unmw/`; `MONITORING_INSPECT_URL` in `local_config.sh` overrides
+it, `no` removes the links).
+
+- Only a registry directory directly in the registry root and an image
+  name present in its ledger are accepted; both are checked against the
+  pipeline's character set first, so no request names a path.
+- The frame is found the way the pages find it (`FrameLocator`): its name
+  directly in `IMAGE_ARCHIVE_DIR` (plain copy before `.fz`), else the upload
+  directory of each run of the frame named in `transient_search_verdicts.txt`
+  (newest run first), wherever that directory has been sorted to
+  (`nmw_results_download_lib.locate_frame`: uploads, the sorted and
+  frame-quality trees, `IMAGE_QUARANTINE_DIR`), else an index of the whole
+  archive (subdirectories). The verdict list and the archive index are read
+  only when a lookup needs them, once per process (every 10 minutes in a
+  long run); answers are memoized as long. Only a regular file whose real
+  path lies inside one of these trees is accepted (mount-point symlinks
+  such as `good_wcs_fd_images` are followed; a FITS symlink pointing
+  elsewhere is not). A frame found nowhere is gone, and the page gets no
+  link for it - links reflect the state of the last rebuild.
+- The page shows a zoom-in (80 x 80 frame pixels, rendered on demand by
+  VaST `make_finding_chart` with `--targetaperturecircle` into a private
+  temporary directory and inlined - nothing is cached or written to the
+  registry) with the aperture drawn at the recorded centre; a measurement
+  made before the geometry was recorded is placed with sky2xy and the
+  current list coordinates (not possible on an fpacked frame: such rows get
+  no link), without a circle. Next to it: date, JD, magnitude, ledger
+  status, the publication verdict computed by `published_rows` with the
+  filters and the list of frames excluded by hand (or "unknown" when one of
+  them cannot be read), camera, field, aperture against the limit, a FITS
+  download link when the frame is web-served, the previous and next
+  measurement whose image can be shown, and a link back to the row.
+- All the work of a request - frame lookup, sky2xy, rendering, dates - runs
+  inside one of the page's own concurrency slots
+  (`uploads/.monitoring_locks/`); when they are busy the visitor gets a 503
+  "reload in a few seconds" page. A HEAD request is answered after the
+  input checks without any of that work. When the publication filters or
+  the list of frames excluded by hand cannot be read, the verdict is shown
+  as unknown and the reason goes to the server's error log, not to the
+  visitor; before that list exists the CGI honours the `manual` rows of
+  every ledger, as the products do.
+
 ## 7. Files changed / added
 
 unmw:
@@ -667,6 +791,13 @@ VaST:
    file). Unset `MONITORING_POSITIONS_FILE` = block skipped entirely.
 9. `util/format_lightcurve_AAVSO.sh` - honor a preset `AAVSO_OBSCODE`
    environment variable over the header-file lookup and the built-in default.
+
+2026-12-10 (sections 6.7, 6.8): `monitoring_inspect.py` (NEW CGI),
+`nmw_monitoring_lib.py` (geometry, filters, `FrameLocator`, page links),
+`monitoring_update.py` (`--set-filter`, `--clear-filter`, geometry in the
+ingest and the manual modes), `custom_http_server.py` and
+`start_unmw_here_with_sthttpd.sh` (local CGI route); VaST
+`transient_factory_test31.sh` (geometry columns of the hand-off rows).
    (Everything else on the VaST side is reused as-is; monitoring measurements
    inherit the airmass-aware zero-point through the factory machinery.)
 

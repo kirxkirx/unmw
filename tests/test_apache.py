@@ -69,7 +69,8 @@ def apache(tmp_path):
     for name in ('.htaccess', 'wrapper.sh', 'upload.py3', 'upload.py2',
                  'nmw_fs_check.py', 'nmw_coord_lib.py', 'forced_phot_download.py',
                  'nmw_results_download_lib.py', 'nmw_forced_phot_lib.py',
-                 'nmw_archive_phot_lib.py'):
+                 'nmw_archive_phot_lib.py', 'monitoring_inspect.py',
+                 'nmw_monitoring_lib.py'):
         shutil.copy2(REPO / name, app / name)
     shutil.copy2(REPO / 'tests' / '.htaccess', app / 'tests' / '.htaccess')
     (app / 'tests' / 'private.txt').write_text('PRIVATE TEST DATA')
@@ -348,3 +349,33 @@ def test_results_download_over_http(apache):
         code, body, _ = apache.request('GET', '/cgi-bin/unmw/forced_phot_download.py?request='
                                        + bad + '&what=zip')
         assert code == 404 and b'PRIVATE' not in body
+
+
+def test_monitoring_inspection_over_http(apache):
+    """The source pages link /cgi-bin/unmw/monitoring_inspect.py with the
+    image name URL-encoded: a '+' in it must reach the CGI intact."""
+    source = apache.app / 'uploads' / 'monitoring' / 'SRC'
+    source.mkdir(parents=True)
+    image = 'wcs_fd_Field+01_2026-12-09_19-00-45_001.fits'
+    (source / 'measured_images.txt').write_text(
+        '# image_basename JD mag err status camera\n'
+        '{} 2461384.5 12.0000 0.0300 detection C1 5.0 10.0 20.0\n'
+        .format(image))
+    path = '/cgi-bin/unmw/monitoring_inspect.py?' + urllib.parse.urlencode(
+        {'source': 'SRC', 'image': image})
+    assert '%2B' in path
+    code, body, headers = apache.request('GET', path)
+    assert code == 200, body
+    assert image.encode() in body and b'no longer on disk' in body
+    assert headers.get('Content-Type', '').startswith('text/html')
+    code, body, _ = apache.request(
+        'GET', '/cgi-bin/unmw/monitoring_inspect.py?source=..&image=' +
+        urllib.parse.quote(image))
+    assert code == 400
+    code, _, _ = apache.request(
+        'GET', '/cgi-bin/unmw/monitoring_inspect.py?source=SRC&image=' +
+        urllib.parse.quote(image.replace('Field', 'Other')))
+    assert code == 404
+    # the helper module is not a CGI entry point
+    code, _, _ = apache.request('GET', '/cgi-bin/unmw/nmw_monitoring_lib.py')
+    assert code == 403

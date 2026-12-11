@@ -125,6 +125,36 @@ Modes (see source_monitoring_design.md):
       "AT 2026xyz" for "AT 2026xyz - Nova in Cyg 2026").
   --clear-detection-threshold <source>
       Remove the manual threshold and rebuild the products.
+  --set-filter <source> aperture-limit <pix>
+  --set-filter <source> exclude-camera <camera>
+  --set-filter <source> exclude-field <field>
+  --clear-filter <source> aperture-limit
+  --clear-filter <source> exclude-camera <camera>
+  --clear-filter <source> exclude-field <field>
+      Per-source publication filters (publication_filters.txt in the
+      source's registry directory, machine-local like the threshold).
+      aperture-limit: a measurement made with an aperture diameter larger
+      than <pix> pixels is not published - for a blended source, whose
+      aperture takes in a neighbouring star when the seeing or focus is
+      worse than usual - whether it is a detection or an upper limit;
+      measurements made before the aperture was recorded in the ledger
+      (2026-12) pass. exclude-camera / exclude-field: no measurement from
+      that camera (CAMERA_SETTINGS value, e.g. TTUQ2b1x1) or field (as in
+      the image names, e.g. Cyg-04-Q2b1x1) is published for this source;
+      the camera or field must occur in its ledger. Applied at product
+      rebuild, before the within-visit check, so retroactive and fully
+      reversible; the held-back measurements are listed as excluded with
+      the reason aperture_too_large, camera_excluded or field_excluded.
+      Every AAVSO record the change withdraws or newly publishes is
+      logged. These rules belong to one source; a bad frame is excluded
+      for every source with --exclude-measurement. <source> is matched as
+      for --set-detection-threshold.
+  Since 2026-12 every new ledger row records the geometry of its
+  measurement (aperture diameter and aperture centre in pixels); the
+  source pages link each measurement whose image is still on disk to the
+  inspection CGI monitoring_inspect.py, which shows the aperture on the
+  image (MONITORING_INSPECT_URL in local_config.sh overrides its default
+  URL /cgi-bin/unmw/monitoring_inspect.py; 'no' removes the links).
 
 All manual modes refuse to run in a CGI environment, take the global
 monitoring lock and EXIT (never queue) when another instance holds it.
@@ -133,7 +163,6 @@ Monitoring measurements always run with FORCED_PHOTOMETRY_AIRMASS_ZEROPOINT=yes.
 
 import os
 import shutil
-import subprocess
 import sys
 import time
 
@@ -195,7 +224,7 @@ def load_context():
         'IMAGE_QUARANTINE_DIR', 'REFERENCE_IMAGES',
         'URL_OF_DATA_PROCESSING_ROOT', 'AAVSO_OBSCODE',
         'MONITORING_RESCAN_WORKERS', 'MONITORING_PAGE_MESSAGE',
-        'MONITORING_EDGE_MARGIN_PIX')
+        'MONITORING_EDGE_MARGIN_PIX', 'MONITORING_INSPECT_URL')
     uploads_dir = (cfg.get('IMAGE_DATA_ROOT') or '').strip() or 'uploads'
     local_config_path = os.path.join(script_dir, 'local_config.sh')
     return script_dir, cfg, uploads_dir, local_config_path
@@ -209,41 +238,9 @@ def read_factory_text(cfg):
     return _read_factory_text(vast_dir) or ''
 
 
-def sky2xy_on_image(vast_dir, fits_path, ra, dec):
-    """One sky2xy call: (x, y) pixel coordinates or None when the position
-    is off the image or the call fails.
-
-    The raw sky2xy verdict is verified with the geometric coverage check
-    (nmw_coord_lib._image_covers_position): the inverse SIP distortion
-    polynomial, evaluated for a position far outside the frame, can fold
-    that position onto valid-looking pixel coordinates - GK Per got fake
-    monitoring upper limits from Lac-01 frames 50 deg away because the
-    --prepare coverage test here trusted sky2xy alone. A None verdict from
-    the verification (tooling failure) keeps the match (fail open)."""
-    sky2xy = os.path.join(vast_dir, 'lib', 'bin', 'sky2xy')
-    try:
-        result = subprocess.run([sky2xy, fits_path, ra, dec],
-                                capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    output = (result.stdout or '') + (result.stderr or '')
-    if 'off image' in output or 'offscale' in output:
-        return None
-    tokens = output.split()
-    if len(tokens) < 2:
-        return None
-    try:
-        x, y = float(tokens[-2]), float(tokens[-1])
-    except ValueError:
-        return None
-    try:
-        ra_deg, dec_deg = ncl._hms_to_deg(ra, dec)
-    except (ValueError, TypeError):
-        return (x, y)
-    if ncl._image_covers_position(fits_path, ra_deg, dec_deg,
-                                  vast_dir) is False:
-        return None
-    return (x, y)
+# One sky2xy call with the geometric verification; it lives in the library
+# because the inspection CGI places legacy measurements with it too
+sky2xy_on_image = nml.sky2xy_on_image
 
 
 def list_entries_or_exit():
@@ -376,9 +373,15 @@ def mode_ingest(raw_path, rejected=False):
         source_id, basename, jd, mag, err, status, camera = parts[:7]
         if rejected and status != 'edge':
             status = nml.RUN_ERROR_STATUS
-        rows_by_source.setdefault(source_id, []).append(
-            {'basename': basename, 'jd': jd, 'mag': mag, 'err': err,
-             'status': status, 'camera': camera})
+        row = {'basename': basename, 'jd': jd, 'mag': mag, 'err': err,
+               'status': status, 'camera': camera}
+        # A factory that records the geometry adds the aperture diameter and
+        # the aperture centre (pixels) to its measured rows; a measurement a
+        # rejected run relabels run_error keeps them. Malformed values are
+        # recorded as unknown (nml.geometry_text).
+        if len(parts) >= 10:
+            row['aperture'], row['x'], row['y'] = parts[7:10]
+        rows_by_source.setdefault(source_id, []).append(row)
     if not rows_by_source:
         log('{}: no measurement rows in {}'.format(mode_name, raw_path))
         return 0
@@ -406,6 +409,7 @@ def mode_ingest(raw_path, rejected=False):
             'file)'.format(mode_name, exc, raw_path))
         return 1
     n_total = 0
+    failed_sources = []
     for source_id, rows in sorted(rows_by_source.items()):
         source_dir = nml.source_dir_path(uploads_dir, source_id)
         if not os.path.isdir(source_dir):
@@ -445,11 +449,18 @@ def mode_ingest(raw_path, rejected=False):
         n_total += n_added
         log('{}: {}: {} new row(s), {} duplicate(s) skipped'.format(
             mode_name, source_id, n_added, len(rows) - n_added))
-        nml.rebuild_source_products(uploads_dir, entry, cfg, factory_text,
-                                    None if rejected else excluded_frames)
+        if nml.rebuild_source_products(uploads_dir, entry, cfg, factory_text,
+                                       None if rejected
+                                       else excluded_frames) is False:
+            failed_sources.append(source_id)
     nml.rebuild_central_index(uploads_dir, entries,
                               (cfg.get('VAST_REFERENCE_COPY') or '').strip())
     log('{}: done, {} row(s) appended'.format(mode_name, n_total))
+    if failed_sources:
+        log('{}: WARNING: rows recorded, but these sources could not be '
+            'rebuilt and still publish their old files: {}'.format(
+                mode_name, ' '.join(failed_sources)))
+        return 1
     return 0
 
 
@@ -729,7 +740,12 @@ def measure_images_for_source(cfg, local_config_path, entry, images,
                      'mag': '{}'.format(fp.get('mag', '99.0000')),
                      'err': '{}'.format(fp.get('err', '99.0000')),
                      'status': status,
-                     'camera': camera})
+                     'camera': camera,
+                     # the geometry of the measurement (None for an
+                     # off-frame 'edge' result): the aperture limit of the
+                     # publication filters and the inspection CGI use it
+                     'aperture': fp.get('aperture'),
+                     'x': fp.get('x'), 'y': fp.get('y')})
                 log('{}: {}/{} {} {} {} {}'.format(
                     source_id, idx, len(todo), os.path.basename(img),
                     pending_rows[-1]['mag'], pending_rows[-1]['err'],
@@ -838,25 +854,35 @@ def mode_rebuild_pages():
             return 1
         vast_dir = (cfg.get('VAST_REFERENCE_COPY') or '').strip()
         n = 0
+        failed = []
         for entry in entries:
             if not os.path.isdir(nml.source_dir_path(uploads_dir,
                                                      entry['source_id'])):
                 continue
-            nml.rebuild_source_products(uploads_dir, entry, cfg, factory_text,
-                                        excluded_frames)
-            n += 1
-            log('{}: products rebuilt'.format(entry['source_id']))
+            # False is the explicit "not rebuilt" (unreadable filters)
+            if nml.rebuild_source_products(uploads_dir, entry, cfg,
+                                           factory_text,
+                                           excluded_frames) is False:
+                failed.append(entry['source_id'])
+            else:
+                n += 1
+                log('{}: products rebuilt'.format(entry['source_id']))
         nml.rebuild_central_index(uploads_dir, entries, vast_dir,
                                   excluded_frames)
         log('rebuilt {} source page(s) + the central index'.format(n))
+        if failed:
+            log('WARNING: NOT rebuilt, their published files are unchanged '
+                '(see the messages above): {}'.format(' '.join(failed)))
+            return 1
         return 0
     finally:
         lock_fh.close()
 
 
 def _aavso_points(source_dir):
-    """{(JD, MAG)} of the records of a source's lightcurve_aavso.txt - what
-    the AAVSO robot reads."""
+    """{(JD, MAG, FILTER)} of the records of a source's lightcurve_aavso.txt
+    - what the AAVSO robot reads (records of two cameras with different
+    bands can share a JD and magnitude)."""
     points = set()
     try:
         with open(os.path.join(source_dir, nml.AAVSO_BASENAME),
@@ -866,21 +892,26 @@ def _aavso_points(source_dir):
                     continue
                 parts = line.rstrip('\n').rsplit(',', 14)
                 if len(parts) == 15:
-                    points.add((parts[1], parts[2]))
+                    points.add((parts[1], parts[2], parts[4]))
     except OSError:
         pass
     return points
 
 
 def rebuild_and_report(tag, uploads_dir, entry, cfg, factory_text, frames,
-                       own_cores=()):
+                       own_cores=(), before=None):
     """Rebuild the products of a source and log every published record that
     the rebuild added or removed, compared with the lightcurve_aavso.txt on
-    disk before - except the records of the frames own_cores (the frame
-    being excluded or restored). Such a record changed for another reason:
-    the within-visit check judging a visit again, an exclusion applied now,
-    rows appended meanwhile - and nobody vetted it. Returns True when the
-    published records changed at all."""
+    disk before (or with before, the caller's earlier _aavso_points
+    snapshot: a caller that changes a setting takes it first, so an ingest
+    rebuilding the source in between cannot hide the change) - except the
+    records of the frames own_cores (the frame being excluded or restored).
+    Such a record changed for another reason: the within-visit check
+    judging a visit again, an exclusion applied now, rows appended
+    meanwhile - and nobody vetted it. Returns True when the published
+    records changed at all, False when they did not, and None when the
+    products could not be rebuilt (unreadable publication filters: the
+    published files are left as they were)."""
     source_dir = nml.source_dir_path(uploads_dir, entry['source_id'])
     own_jds = set()
     if own_cores:
@@ -891,30 +922,37 @@ def rebuild_and_report(tag, uploads_dir, entry, cfg, factory_text, frames,
                     own_jds.add('{:.5f}'.format(float(row['jd'])))
                 except ValueError:
                     pass
-    before = _aavso_points(source_dir)
-    nml.rebuild_source_products(uploads_dir, entry, cfg, factory_text, frames)
+    if before is None:
+        before = _aavso_points(source_dir)
+    if nml.rebuild_source_products(uploads_dir, entry, cfg, factory_text,
+                                   frames) is False:
+        log('{}: {}: WARNING: products NOT rebuilt - the published files are '
+            'unchanged (see the message above)'.format(tag,
+                                                       entry['source_id']))
+        return None
     after = _aavso_points(source_dir)
-    for jd, mag in sorted(after - before):
+    for jd, mag, band in sorted(after - before):
         if jd not in own_jds:
             log('{}: {}: NOW PUBLISHED by this rebuild - check it, nobody has '
-                'vetted it: JD {} mag {}'.format(tag, entry['source_id'], jd,
-                                                 mag))
-    for jd, mag in sorted(before - after):
+                'vetted it: JD {} mag {} {}'.format(tag, entry['source_id'],
+                                                    jd, mag, band))
+    for jd, mag, band in sorted(before - after):
         if jd not in own_jds:
-            log('{}: {}: withdrawn by this rebuild: JD {} mag {}'.format(
-                tag, entry['source_id'], jd, mag))
+            log('{}: {}: withdrawn by this rebuild: JD {} mag {} {}'.format(
+                tag, entry['source_id'], jd, mag, band))
     return before != after
 
 
 def apply_excluded_frames(tag, uploads_dir, entries, cfg, factory_text,
-                          frames):
+                          frames, failed=None):
     """Bring the ledgers and products of every activated source in line with
     the frames excluded by hand: flip the detections and upper limits on
     those frames to 'manual' and rebuild the sources that changed or whose
     products are older than their ledger (rebuild_and_report). Covers a
     source re-added with its old registry directory, the rows of an ingest
     that raced an exclusion and the one-time migration. Returns the number
-    of sources rebuilt."""
+    of sources rebuilt; the ids of the sources that could not be rebuilt
+    are appended to failed when it is given."""
     n_rebuilt = 0
     for entry in entries:
         source_id = entry['source_id']
@@ -935,21 +973,33 @@ def apply_excluded_frames(tag, uploads_dir, entries, cfg, factory_text,
         else:
             log('{}: {}: products older than the ledger - rebuilding'.format(
                 tag, source_id))
-        rebuild_and_report(tag, uploads_dir, entry, cfg, factory_text, frames)
+        if rebuild_and_report(tag, uploads_dir, entry, cfg, factory_text,
+                              frames) is None:
+            if failed is not None:
+                failed.append(source_id)
+            continue
         n_rebuilt += 1
     return n_rebuilt
 
 
-def prepare_excluded_frames(tag, uploads_dir, entries, cfg, factory_text):
+def prepare_excluded_frames(tag, uploads_dir, entries, cfg, factory_text,
+                            failed=None):
     """The step every mode holding the global lock starts with: the listed
     frames ({core name: note}), the list created first when there is none
     yet (the one-time migration of the per-source exclusions made before),
-    and applied to every activated source (apply_excluded_frames). Raises
+    and applied to every activated source (apply_excluded_frames; failed
+    collects the sources it could not rebuild). Raises
     nml.ExcludedFramesUnreadable, with nothing changed."""
     listed, _created = nml.ensure_excluded_frames_list(uploads_dir, log)
     frames = set(listed)
-    if apply_excluded_frames(tag, uploads_dir, entries, cfg, factory_text,
-                             frames):
+    not_rebuilt = []
+    n_rebuilt = apply_excluded_frames(tag, uploads_dir, entries, cfg,
+                                      factory_text, frames, not_rebuilt)
+    if failed is not None:
+        failed.extend(not_rebuilt)
+    # the central page is rewritten after a failure too: it counts such a
+    # source as '?'
+    if n_rebuilt or not_rebuilt:
         nml.rebuild_central_index(
             uploads_dir, entries,
             (cfg.get('VAST_REFERENCE_COPY') or '').strip(), frames)
@@ -1022,6 +1072,7 @@ def mode_flag_measurement(image_name, restore):
         changed = list_changed
         n_total = 0
         n_rebuilt = 0
+        failed = []
         for entry in targets:
             source_id = entry['source_id']
             if not nml.ledger_has_frame(uploads_dir, source_id, core):
@@ -1035,12 +1086,22 @@ def mode_flag_measurement(image_name, restore):
             # Rebuilt whatever happened to its rows: a source whose products
             # an interrupted run left behind, or whose row only the list
             # held back, must follow the list too
-            if rebuild_and_report(tag, uploads_dir, entry, cfg, factory_text,
-                                  frames, own_cores=(core,)):
+            result = rebuild_and_report(tag, uploads_dir, entry, cfg,
+                                        factory_text, frames,
+                                        own_cores=(core,))
+            if result is None:
+                failed.append(source_id)
+                continue
+            if result:
                 changed = True
             n_rebuilt += 1
         if n_rebuilt:
             nml.rebuild_central_index(uploads_dir, entries, vast_dir, frames)
+        if failed:
+            log('{}: WARNING: {} recorded, but these sources could not be '
+                'rebuilt and still publish their old files: {}'.format(
+                    tag, core, ' '.join(failed)))
+            return 1
         if restore and not (changed or n_total):
             log('{}: {} was not excluded - nothing changed'.format(tag, core))
             return 1
@@ -1075,9 +1136,11 @@ def mode_sync_exclusions():
         if not entries:
             log('nothing to do: the monitoring list is missing or empty')
             return 1
+        failed = []
         try:
             frames = set(prepare_excluded_frames(
-                tag, uploads_dir, entries, cfg, read_factory_text(cfg)))
+                tag, uploads_dir, entries, cfg, read_factory_text(cfg),
+                failed))
         except nml.ExcludedFramesUnreadable as exc:
             log('{}: {} - nothing changed'.format(tag, exc))
             return 1
@@ -1101,6 +1164,10 @@ def mode_sync_exclusions():
             'left for one source only'.format(
                 tag, len(frames), nml.excluded_frames_path(uploads_dir),
                 n_unlisted))
+        if failed:
+            log('{}: WARNING: these sources could not be rebuilt and still '
+                'publish their old files: {}'.format(tag, ' '.join(failed)))
+            return 1
         return 0
     finally:
         lock_fh.close()
@@ -1164,15 +1231,184 @@ def mode_set_threshold(source_selector, threshold):
         except nml.ExcludedFramesUnreadable as exc:
             log('detection-threshold: {} - nothing changed'.format(exc))
             return 1
-        action = nml.write_detection_threshold(source_dir, threshold)
+        # under the source lock, as the rebuild reads it under that lock
+        source_lock = nml.acquire_source_lock(uploads_dir, entry['source_id'])
+        try:
+            action = nml.write_detection_threshold(source_dir, threshold)
+        except OSError as exc:
+            log('detection-threshold: {}: cannot write {}: {} - nothing '
+                'changed'.format(entry['source_id'],
+                                 nml.DETECTION_THRESHOLD_BASENAME, exc))
+            return 1
+        finally:
+            source_lock.close()
         log('detection-threshold: {}: {}'.format(entry['source_id'],
                                                  action))
         factory_text = read_factory_text(cfg)
         vast_dir = (cfg.get('VAST_REFERENCE_COPY') or '').strip()
-        nml.rebuild_source_products(uploads_dir, entry, cfg, factory_text)
+        rebuilt = nml.rebuild_source_products(uploads_dir, entry, cfg,
+                                              factory_text)
         nml.rebuild_central_index(uploads_dir, entries, vast_dir)
+        if rebuilt is False:
+            log('detection-threshold: {}: WARNING: threshold recorded, but '
+                'the products could NOT be rebuilt (see the message '
+                'above)'.format(entry['source_id']))
+            return 1
         log('detection-threshold: {}: products rebuilt'.format(
             entry['source_id']))
+        return 0
+    finally:
+        lock_fh.close()
+
+
+# --set-filter / --clear-filter rule names -> the rules of the file
+FILTER_KINDS = {
+    'aperture-limit': nml.FILTER_APERTURE_LIMIT,
+    'exclude-camera': nml.FILTER_EXCLUDE_CAMERA,
+    'exclude-field': nml.FILTER_EXCLUDE_FIELD,
+}
+FILTER_USAGE = ('usage: --set-filter <source> aperture-limit <pix> | '
+                'exclude-camera <camera> | exclude-field <field>\n'
+                '       --clear-filter <source> aperture-limit | '
+                'exclude-camera <camera> | exclude-field <field>\n')
+
+
+def _change_filters(filters, rule, value, clear):
+    """Apply one --set-filter / --clear-filter change to a filters dict in
+    place. Returns (changed, description)."""
+    if rule == nml.FILTER_APERTURE_LIMIT:
+        old = filters[rule]
+        if clear:
+            filters[rule] = None
+            return (old is not None,
+                    'aperture limit cleared' if old is not None
+                    else 'no aperture limit was set - nothing changed')
+        filters[rule] = value
+        if old is None:
+            return True, 'aperture limit set to {} pix'.format(
+                nml.format_pixels(value))
+        if old == value:
+            return False, 'the aperture limit is already {} pix'.format(
+                nml.format_pixels(value))
+        return True, 'aperture limit changed from {} to {} pix'.format(
+            nml.format_pixels(old), nml.format_pixels(value))
+    label = 'camera' if rule == nml.FILTER_EXCLUDE_CAMERA else 'field'
+    if clear:
+        if value in filters[rule]:
+            filters[rule].discard(value)
+            return True, '{} {} included again'.format(label, value)
+        return False, '{} {} was not excluded - nothing changed'.format(
+            label, value)
+    if value in filters[rule]:
+        return False, '{} {} is already excluded'.format(label, value)
+    filters[rule].add(value)
+    return True, '{} {} excluded'.format(label, value)
+
+
+def mode_filter(source_selector, kind, value, clear=False):
+    """--set-filter / --clear-filter: change one publication filter rule of
+    one source (nml.PUBLICATION_FILTERS_BASENAME: aperture limit, excluded
+    cameras and fields), then rebuild its products and the central page,
+    logging every AAVSO record the rebuild withdraws or newly publishes
+    (rebuild_and_report). The products are rebuilt even when nothing
+    changed, which repairs a change an interrupted run left behind. See the
+    module docstring for the command line."""
+    tag = 'clear-filter' if clear else 'set-filter'
+    rule = FILTER_KINDS.get(kind)
+    if rule is None:
+        log('{}: unknown filter "{}" - one of {}'.format(
+            tag, kind, ', '.join(sorted(FILTER_KINDS))))
+        return 1
+    if rule == nml.FILTER_APERTURE_LIMIT:
+        if not clear:
+            try:
+                value = nml.parse_aperture_limit(value)
+            except (TypeError, ValueError):
+                log('{}: the aperture limit must be a positive number of '
+                    'pixels, not "{}"'.format(tag, value))
+                return 1
+    elif not nml.valid_filter_token(value):
+        log('{}: "{}" is not a valid {} name'.format(
+            tag, value, 'camera' if rule == nml.FILTER_EXCLUDE_CAMERA
+            else 'field'))
+        return 1
+    script_dir, cfg, uploads_dir, local_config_path = load_context()
+    if not os.path.isdir(nml.monitoring_root(uploads_dir)):
+        log('monitoring is not deployed on this machine (no {} directory)'
+            .format(nml.monitoring_root(uploads_dir)))
+        return 1
+    lock_fh = nml.acquire_global_lock(uploads_dir)
+    if lock_fh is None:
+        log('another monitoring reconcile/rescan is already running - '
+            'exiting (NOT queuing)')
+        return 1
+    try:
+        _, entries = list_entries_or_exit()
+        if not entries:
+            log('nothing to do: the monitoring list is missing or empty')
+            return 1
+        entry, problem = resolve_source_selector(entries, source_selector)
+        if entry is None:
+            log('{}: {}'.format(tag, problem))
+            return 1
+        source_id = entry['source_id']
+        source_dir = nml.source_dir_path(uploads_dir, source_id)
+        if not os.path.isdir(source_dir):
+            log('{}: source {} is not activated on this machine'.format(
+                tag, source_id))
+            return 1
+        factory_text = read_factory_text(cfg)
+        try:
+            frames = set(prepare_excluded_frames(tag, uploads_dir, entries,
+                                                 cfg, factory_text))
+        except nml.ExcludedFramesUnreadable as exc:
+            log('{}: {} - nothing changed'.format(tag, exc))
+            return 1
+        # The file is written under the source lock, as the rebuild reads it
+        source_lock = nml.acquire_source_lock(uploads_dir, source_id)
+        try:
+            try:
+                filters = nml.read_publication_filters(source_dir)
+            except nml.PublicationFiltersUnreadable as exc:
+                log('{}: {} - nothing changed; fix or remove the file '
+                    'first'.format(tag, exc))
+                return 1
+            if not clear and rule != nml.FILTER_APERTURE_LIMIT:
+                # A guard against typos: the camera or field must have been
+                # measured (clearing works whatever the ledger holds)
+                rows, _ = nml.read_ledger(source_dir)
+                if rule == nml.FILTER_EXCLUDE_CAMERA:
+                    known = set(row['camera'] for row in rows)
+                else:
+                    known = set(ncl.field_name_from_fits(row['basename'])
+                                for row in rows)
+                if value not in known:
+                    log('{}: {}: no measurement in the ledger is from the {} '
+                        '{} - nothing changed (known: {})'.format(
+                            tag, source_id,
+                            'camera' if rule == nml.FILTER_EXCLUDE_CAMERA
+                            else 'field', value,
+                            ' '.join(sorted(known)) or 'none'))
+                    return 1
+            changed, description = _change_filters(filters, rule, value,
+                                                   clear)
+            # what the AAVSO file publishes before the change: an ingest that
+            # rebuilds the source between this write and our rebuild cannot
+            # hide the records the change withdraws or adds
+            before = _aavso_points(source_dir)
+            if changed:
+                nml.write_publication_filters(source_dir, filters)
+        finally:
+            source_lock.close()
+        log('{}: {}: {}'.format(tag, source_id, description))
+        result = rebuild_and_report(tag, uploads_dir, entry, cfg,
+                                    factory_text, frames, before=before)
+        nml.rebuild_central_index(
+            uploads_dir, entries, (cfg.get('VAST_REFERENCE_COPY') or '').strip(),
+            frames)
+        if result is None:
+            return 1
+        log('{}: {}: products rebuilt'.format(tag, source_id))
         return 0
     finally:
         lock_fh.close()
@@ -1203,9 +1439,11 @@ def _run_manual_mode(mode, source_selector):
     try:
         # The frames excluded by hand, read once: --exclude-measurement and
         # --restore-measurement take the global lock held for this whole run
+        failed_sources = []
         try:
             excluded_frames = set(prepare_excluded_frames(
-                mode, uploads_dir, entries, cfg, factory_text))
+                mode, uploads_dir, entries, cfg, factory_text,
+                failed_sources))
         except nml.ExcludedFramesUnreadable as exc:
             log('{} - not starting: the measurements on frames excluded by '
                 'hand would be recorded as measured'.format(exc))
@@ -1274,16 +1512,26 @@ def _run_manual_mode(mode, source_selector):
             if n_new > 0 or not os.path.exists(
                     os.path.join(source_dir, 'index.html')) or \
                     nml.products_stale(source_dir):
-                nml.rebuild_source_products(uploads_dir, entry, cfg,
-                                            factory_text, excluded_frames)
-                log('{}: {} new measurement(s), products rebuilt'.format(
-                    source_id, n_new))
+                if nml.rebuild_source_products(uploads_dir, entry, cfg,
+                                               factory_text,
+                                               excluded_frames) is False:
+                    failed_sources.append(source_id)
+                    log('{}: {} new measurement(s) recorded in the ledger, '
+                        'but the products could NOT be rebuilt (see the '
+                        'message above)'.format(source_id, n_new))
+                else:
+                    log('{}: {} new measurement(s), products rebuilt'.format(
+                        source_id, n_new))
             else:
                 log('{}: up to date'.format(source_id))
         nml.rebuild_central_index(uploads_dir, entries,
                                   (cfg.get('VAST_REFERENCE_COPY') or '').strip(),
                                   excluded_frames)
         log('central index rebuilt')
+        if failed_sources:
+            log('WARNING: measurements recorded, but these sources still '
+                'publish their old files: {}'.format(' '.join(failed_sources)))
+            return 1
         return 0
     finally:
         lock_fh.close()
@@ -1326,6 +1574,16 @@ def main(argv):
         return mode_set_threshold(argv[2], threshold)
     if len(argv) >= 3 and argv[1] == '--clear-detection-threshold':
         return mode_set_threshold(argv[2], None)
+    if len(argv) >= 2 and argv[1] in ('--set-filter', '--clear-filter'):
+        clear = argv[1] == '--clear-filter'
+        args = argv[2:]
+        # every rule takes a value, except clearing the aperture limit
+        n_expected = 2 if clear and args[1:2] == ['aperture-limit'] else 3
+        if len(args) != n_expected:
+            sys.stderr.write(FILTER_USAGE)
+            return 1
+        return mode_filter(args[0], args[1],
+                           args[2] if n_expected == 3 else None, clear=clear)
     if len(argv) >= 3 and argv[1] in ('--exclude-measurement',
                                       '--restore-measurement'):
         if len(argv) > 3:

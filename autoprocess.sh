@@ -1257,12 +1257,20 @@ if [ -n "$MONITORING_POSITIONS_FILE" ] && [ -s transient_report/monitoring_raw_m
   # cloud-affected frames to 'cloudy'; it always exits 0 and leaves the
   # raw file untouched on any trouble, so it can never block the ingest
   python3 "$UNMW_SCRIPT_DIR_FOR_MONITORING/monitoring_update.py" --frame-quality "$MONITORING_RAW_ABS" "$PWD" >> "$IMAGE_DATA_ROOT/monitoring_update.log" 2>&1
-  python3 "$UNMW_SCRIPT_DIR_FOR_MONITORING/monitoring_update.py" --ingest "$MONITORING_RAW_ABS" >> "$IMAGE_DATA_ROOT/monitoring_update.log" 2>&1
-  echo "Source monitoring: ingest completed for $MONITORING_RAW_ABS" | tee -a "$AUTOPROCESS_LOG"
+  # A nonzero exit: the measurements could not be recorded, or a source's
+  # published files could not be rebuilt (e.g. an unreadable
+  # publication_filters.txt) - the details are in monitoring_update.log
+  if python3 "$UNMW_SCRIPT_DIR_FOR_MONITORING/monitoring_update.py" --ingest "$MONITORING_RAW_ABS" >> "$IMAGE_DATA_ROOT/monitoring_update.log" 2>&1 ;then
+   echo "Source monitoring: ingest completed for $MONITORING_RAW_ABS" | tee -a "$AUTOPROCESS_LOG"
+  else
+   echo "Source monitoring: ingest of $MONITORING_RAW_ABS finished with problems - see $IMAGE_DATA_ROOT/monitoring_update.log" | tee -a "$AUTOPROCESS_LOG"
+  fi
  else
   echo "Source monitoring: recording $MONITORING_RAW_ABS as rejected (run_error), NOT publishing it - the transient search run was rejected ($RUN_VERDICT): $RUN_VERDICT_REASON" | tee -a "$AUTOPROCESS_LOG"
   echo "monitoring: $(date '+%Y-%m-%d %H:%M:%S') --ingest-rejected: $MONITORING_RAW_ABS - the transient search run was rejected ($RUN_VERDICT): $RUN_VERDICT_REASON" >> "$IMAGE_DATA_ROOT/monitoring_update.log"
-  python3 "$UNMW_SCRIPT_DIR_FOR_MONITORING/monitoring_update.py" --ingest-rejected "$MONITORING_RAW_ABS" >> "$IMAGE_DATA_ROOT/monitoring_update.log" 2>&1
+  if ! python3 "$UNMW_SCRIPT_DIR_FOR_MONITORING/monitoring_update.py" --ingest-rejected "$MONITORING_RAW_ABS" >> "$IMAGE_DATA_ROOT/monitoring_update.log" 2>&1 ;then
+   echo "Source monitoring: recording $MONITORING_RAW_ABS as rejected finished with problems - see $IMAGE_DATA_ROOT/monitoring_update.log" | tee -a "$AUTOPROCESS_LOG"
+  fi
  fi
 fi
 # The verdict of a successful run, now that its monitoring measurements are in

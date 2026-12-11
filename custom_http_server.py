@@ -38,12 +38,16 @@ class CustomCGIHTTPRequestHandler(CGIHTTPRequestHandler):
             script = self.path.split('?')[0][1:]  # Remove leading /
             self.cgi_info = "", script
             return True
-        # Route fastplot.py CGI requests (both direct and production-path)
-        if self.path.startswith("/fastplot.py") or self.path.startswith("/cgi-bin/unmw/fastplot.py"):
-            # Preserve query string - run_cgi() extracts QUERY_STRING from rest
-            query_part = self.path[self.path.index('?'):] if '?' in self.path else ""
-            self.cgi_info = "", "fastplot.py" + query_part
-            return True
+        # Route fastplot.py and monitoring_inspect.py CGI requests (both
+        # direct and production-path: the monitoring source pages link
+        # /cgi-bin/unmw/monitoring_inspect.py)
+        path_only = self.path.split('?', 1)[0]
+        for script in ("fastplot.py", "monitoring_inspect.py"):
+            if path_only in ("/" + script, "/cgi-bin/unmw/" + script):
+                # Preserve query string - run_cgi() extracts QUERY_STRING from rest
+                query_part = self.path[self.path.index('?'):] if '?' in self.path else ""
+                self.cgi_info = "", script + query_part
+                return True
         return super().is_cgi()
 
     def translate_path(self, path):

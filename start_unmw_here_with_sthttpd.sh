@@ -198,6 +198,7 @@ mkdir -p cgi-bin/unmw
 ln -sf ../../upload.py3 cgi-bin/unmw/upload.py
 ln -sf ../../fastplot.py cgi-bin/unmw/fastplot.py
 ln -sf ../../coord_search.py cgi-bin/unmw/coord_search.py
+ln -sf ../../monitoring_inspect.py cgi-bin/unmw/monitoring_inspect.py
 echo "Created cgi-bin/unmw/ directory with CGI symlinks"
 
 # Set up web interface directory

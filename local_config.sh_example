@@ -342,6 +342,17 @@ export MONITORING_RESCAN_WORKERS=12
 # Falls back to 100 when neither is set.
 #export MONITORING_EDGE_MARGIN_PIX=100
 
+# URL of the inspection CGI monitoring_inspect.py that the image names on the
+# monitoring source pages link to (the measurement shown on its image with
+# the aperture drawn). The source pages are static files under /unmw/uploads/
+# while the CGIs run under /cgi-bin/unmw/, hence the absolute default below;
+# set "no" to remove the links. The CGI finds the frames in IMAGE_ARCHIVE_DIR
+# and, through transient_search_verdicts.txt, in their upload directory under
+# IMAGE_DATA_ROOT or IMAGE_QUARANTINE_DIR (wherever it has been sorted to);
+# only images it can find get a link. NMW_CALIBRATION, when set here, is where
+# it reads monitoring_list.txt.
+#export MONITORING_INSPECT_URL="/cgi-bin/unmw/monitoring_inspect.py"
+
 # Magnitude calibration catalog for the forced photometry tools (the
 # coordinate/archival forced photometry pages and the monitoring
 # backfill/rescan measurements; VaST util/forced_photometry.sh reads this).
