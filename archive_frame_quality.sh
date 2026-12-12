@@ -96,6 +96,7 @@ export LC_ALL
 SCRIPTDIR=$(dirname "$(readlink -f "$0")")
 
 ##### Thresholds #####
+# These image quality cuts are optimized for the NMW-TexasTech cameras.
 # Set by the shared geometry policy in review_archive_frames.py.
 TWILIGHT_SUN_ALT_DEG=$(python3 "$SCRIPTDIR/review_archive_frames.py" --sun-limit) || exit 2
 FLOOR_BELOW_CAMERA_CLEAR_MAG=1.0
