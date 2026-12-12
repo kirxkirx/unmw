@@ -87,13 +87,13 @@ mechanisms `coord_search.py` already uses; they are moved into a shared module
   `img_<YYYY-MM-DD>_<...field+camera+id...>` and contain the calibrated,
   plate-solved images `wcs_fd_<Field>-..._LIGHTs_NNNN.fits` (the only ones we
   measure -- they carry WCS for RA/Dec -> pixel and are dark+flat corrected).
-- Secondary image trees, scanned with the same date window and field filter:
-  `uploads/good_wcs_fd_images/`, where archive QA publishes approved
-  `wcs_fd_*` frames keeping the `img_<S>` layout (still
-  served, so these rows keep their FITS link), and, when
-  `IMAGE_QUARANTINE_DIR` is configured, that tree and its own
-  `good_wcs_fd_images/` (not served: no FITS link). A frame listed by more
-  than one tree is measured once.
+- The same date window and field filter apply after sorting. The search includes
+  `frame_quality/review/img_<S>/` for staged uploads, `frame_quality/review/<reason>/`
+  for undecided frames, manually approved `good/` subdirectories under either quality
+  verdict, and `good_wcs_fd_images/img_<S>/` for accepted frames. The same layout
+  is searched in a separate `IMAGE_DATA_ROOT` or configured `IMAGE_QUARANTINE_DIR`.
+  Only frames under the served uploads tree have full-frame FITS links.
+  A frame listed by more than one tree is measured once.
 - Reference images: `$REFERENCE_IMAGES`
   (`/data_ssd/NMW-TexasTech/reference_imgs`), one or more reference frames per
   field per camera.

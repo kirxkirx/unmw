@@ -4,8 +4,8 @@ CGI: forced-photometry lightcurve at a sky position over a recent time window.
 
 The user enters one sky position. The page finds recent plate-solved
 (wcs_ prefix) frames in the work directory and optional quarantine tree.
-Both trees can hold img_* uploads, the good_wcs_fd_images/ archive and
-manually approved frames in frame_quality/.
+Both trees can hold img_* uploads, the good_wcs_fd_images/ archive, and
+frames awaiting review or manually approved in frame_quality/.
 The page runs the C forced-photometry implementation on the selected fields
 (util/forced_photometry.sh with FORCED_PHOTOMETRY_ONLY_C=yes), and presents the
 results -- newest first -- as an HTML table (with a full-frame preview and a
@@ -119,6 +119,15 @@ _ROW_FLUSH_PAD = "<!-- " + (" " * 1500) + " -->\n"
 
 # ---------- image discovery ----------
 
+def _date_from_match(match):
+    if match is None:
+        return None
+    try:
+        return datetime.date(*map(int, match.groups()[:3]))
+    except ValueError:
+        return None
+
+
 def list_recent_field_images(uploads_dir, covering_fields, window_days,
                              unreadable=None):
     """Return absolute paths of plate-solved images in the last window_days
@@ -146,14 +155,8 @@ def list_recent_field_images(uploads_dir, covering_fields, window_days,
         return images
     dated = []
     for name in entries:
-        m = IMG_DIR_RE.match(name)
-        if not m:
-            continue
-        try:
-            ddate = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        except ValueError:
-            continue
-        if ddate < cutoff:
+        ddate = _date_from_match(IMG_DIR_RE.match(name))
+        if ddate is None or ddate < cutoff:
             continue
         dated.append((ddate, name))
     # Newest directory date first; the per-image JD sort happens later anyway.
@@ -179,12 +182,23 @@ def list_recent_field_images(uploads_dir, covering_fields, window_days,
     return images
 
 
-def list_recent_approved_frames(root, covering_fields, window_days, unreadable=None):
-    """Find plate-solved frames marked good by hand in the quality archive."""
+def list_recent_quality_frames(root, covering_fields, window_days, unreadable=None):
+    """Find staged, under-review and manually approved plate-solved frames."""
     cutoff = datetime.date.today() - datetime.timedelta(days=window_days - 1)
-    frames = []
-    for directory in rdl.quality_frame_dirs(root, statuses=('good',),
+    images = []
+    needs_date = []
+    for directory in rdl.quality_frame_dirs(root, statuses=('good',), review_statuses=('', 'good'),
                                            unreadable=unreadable):
+        # Staged frames already have an upload date, even before the first measurement.
+        bucket = os.path.basename(directory)
+        if bucket == 'good':
+            bucket = os.path.basename(os.path.dirname(directory))
+        upload_match = IMG_DIR_RE.match(bucket)
+        if upload_match:
+            date = _date_from_match(upload_match)
+            if date is None or date < cutoff:
+                continue
+        matches = images if upload_match else needs_date
         try:
             names = sorted(os.listdir(directory))
         except OSError as err:
@@ -198,20 +212,14 @@ def list_recent_approved_frames(root, covering_fields, window_days, unreadable=N
                 continue
             path = os.path.abspath(os.path.join(directory, name))
             if os.path.isfile(path) and rdl.recent_frame_within(path, root):
-                frames.append(path)
+                matches.append(path)
 
-    uploads = rdl.quality_upload_dirs(root, {os.path.basename(p) for p in frames})
-    images = []
-    for path in frames:
+    uploads = rdl.quality_upload_dirs(root, {os.path.basename(p) for p in needs_date})
+    for path in needs_date:
         name = os.path.basename(path)
         match = IMG_DIR_RE.match(uploads.get(name, '')) or _IMG_TS_RE.search(name)
-        if match is None:
-            continue
-        try:
-            date = datetime.date(*map(int, match.groups()[:3]))
-        except ValueError:
-            continue
-        if date >= cutoff:
+        date = _date_from_match(match)
+        if date is not None and date >= cutoff:
             images.append(path)
     return images
 
@@ -514,15 +522,14 @@ def main():
             print(page_end_html())
             return
         _warn_unreadable(unreadable, 'the uploads directory')
-        # Search the archives in each root. Only the curated sorted tree
-        # and frames manually marked good enter a new lightcurve.
+        # Follow the same frames from upload through staging, review and acceptance.
         sorted_subdir = rdl.SORTED_GOOD_SUBDIR
-        quality_name = "the manually approved frame_quality/ folders"
+        quality_name = "the frame_quality/ folders for pending and approved images"
         no_links = " (no FITS download links for these)"
         secondary_trees = [
             (os.path.join(TEMP_PARENT, sorted_subdir),
              "the sorted {}/ directory".format(sorted_subdir), '', list_recent_field_images),
-            (TEMP_PARENT, quality_name, '', list_recent_approved_frames),
+            (TEMP_PARENT, quality_name, '', list_recent_quality_frames),
         ]
         data_root = (cfg.get('IMAGE_DATA_ROOT') or '').strip()
         if data_root and os.path.realpath(data_root) != os.path.realpath(TEMP_PARENT):
@@ -532,7 +539,7 @@ def main():
                  "the {}/ directory of the work directory".format(sorted_subdir),
                  no_links, list_recent_field_images),
                 (data_root, quality_name + " of the work directory",
-                 no_links, list_recent_approved_frames),
+                 no_links, list_recent_quality_frames),
             ])
         quarantine_dir = (cfg.get('IMAGE_QUARANTINE_DIR') or '').strip()
         if quarantine_dir:
@@ -542,7 +549,7 @@ def main():
                  "the {}/ directory of the quarantine tree".format(sorted_subdir),
                  no_links, list_recent_field_images),
                 (quarantine_dir, quality_name + " of the quarantine tree",
-                 no_links, list_recent_approved_frames),
+                 no_links, list_recent_quality_frames),
             ])
 
         def _dedup_key(path):

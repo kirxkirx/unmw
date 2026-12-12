@@ -443,6 +443,49 @@ def test_forced_photometry_cgi_reads_manually_approved_frames_through_links(
     assert "target='_blank'>FITS</a>" not in output
 
 
+def test_forced_photometry_cgi_measures_staged_and_undecided_frames(
+        app_sandbox, forced_phot_engine, capsys):
+    today = datetime.date.today().isoformat()
+    old = (datetime.date.today() - datetime.timedelta(days=60)).isoformat()
+    upload = 'img_{}_upload'.format(today)
+    uploads = app_sandbox.paths['uploads']
+    review = uploads / 'frame_quality' / 'review'
+    disk = app_sandbox.root / 'review_disk'
+    review.parent.mkdir()
+    review.symlink_to(disk, target_is_directory=True)
+    quarantine = app_sandbox.root / 'quarantine'
+    app_sandbox.config['IMAGE_QUARANTINE_DIR'] = str(quarantine)
+    quarantine_quality = quarantine / 'frame_quality'
+
+    staged = 'wcs_fd_Vul8_staged.fts.fz'
+    marked_good = 'wcs_fd_Vul8_approved.fits'
+    undecided = 'wcs_Vul8_{}_03-00-00_001.fits'.format(today)
+    logged = 'wcs_fd_Vul8_from_measurements.fits'
+    _make_frames({
+        disk / upload: [staged],
+        disk / upload / 'good': [marked_good],
+        disk / upload / 'bad': ['wcs_fd_Vul8_{}_03-00-00_003.fits'.format(today)],
+        disk / ('img_{}_old'.format(old)): ['wcs_fd_Vul8_{}_03-00-00_004.fits'.format(today)],
+        disk / 'sky_structure': [undecided, 'fd_Vul8_{}_03-00-00_005.fits'.format(today),
+                                 'wcs_fd_Cyg1_{}_03-00-00_006.fits'.format(today),
+                                 'wcs_Vul8_{}_03-00-00_002.fits'.format(old)],
+        quarantine_quality / 'review' / 'transparency': [logged, undecided + '.fz'],
+    })
+    (quarantine_quality / 'measurements.txt').write_text(
+        'img_dir={} frame={}\n'.format(upload, logged))
+
+    coord_forced_photometry.main()
+    output = capsys.readouterr().out
+    assert 'Performing forced photometry on 4 images' in output
+    assert set(forced_phot_engine) == {
+        str(review / upload / staged),
+        str(review / upload / 'good' / marked_good),
+        str(review / 'sky_structure' / undecided),
+        str(quarantine_quality / 'review' / 'transparency' / logged),
+    }
+    assert '/uploads/frame_quality/review/sky_structure/' + undecided in output
+
+
 @pytest.fixture
 def plot_sandbox(tmp_path, monkeypatch):
     root = tmp_path / "plot dir with ' quotes"

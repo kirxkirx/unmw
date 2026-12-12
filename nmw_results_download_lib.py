@@ -438,11 +438,16 @@ def _is_regular_file(path):
 
 
 def quality_frame_dirs(root, statuses=('', 'good', 'bad'), unreadable=None,
-                       img_dir=''):
-    """Flat quality and staging directories, scoped to an upload when known."""
+                       img_dir='', *, review_statuses=None):
+    """Flat quality and staging directories, scoped to an upload when known.
+
+    The empty status selects files directly in the reason or upload folder.
+    Pass review_statuses to select different statuses under review and rejected.
+    """
     if not root:
         return
     for verdict in QUALITY_VERDICTS:
+        labels = review_statuses if verdict == 'review' and review_statuses is not None else statuses
         verdict_dir = os.path.join(root, FRAME_QUALITY_SUBDIR, verdict)
         try:
             reasons = sorted(os.listdir(verdict_dir))
@@ -456,10 +461,10 @@ def quality_frame_dirs(root, statuses=('', 'good', 'bad'), unreadable=None,
             if reason.startswith('.'):
                 continue
             staged_upload = verdict == 'review' and _IMG_DIR_RE.fullmatch(reason)
-            if staged_upload and ('' not in statuses or (img_dir and reason != img_dir)):
+            if staged_upload and img_dir and reason != img_dir:
                 continue
             reason_dir = os.path.join(verdict_dir, reason)
-            for status in (('',) if staged_upload else statuses):
+            for status in labels:
                 directory = os.path.join(reason_dir, status) if status else reason_dir
                 if os.path.isdir(directory):
                     yield directory
