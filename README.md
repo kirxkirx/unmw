@@ -653,9 +653,26 @@ The next run resumes with the remaining frames. Milky Way structure and uniform
 attenuation can be acceptable. Look for patchy extinction or stellar losses
 that vary across the field. The `--with-context` option opens available
 comparison images first. X or Q closes a comparison without recording a
-decision. A field template requires visually approved references from three
-other dark nights, on the same camera and meridian side. The visual template
-provides evidence to inspect.
+decision. This optional visual comparison uses approved references from
+three other dark nights on the same camera and meridian side.
+
+A frame otherwise ready to keep can pass as `repeated_sky_structure` when
+the sky pattern recurs at the same pointing. This check requires airmass ≤2,
+a complete 6×4 grid, and at least two earlier dark nights matching the camera,
+field, meridian side, exposure time and pointing (within 0.25°). It uses
+one photometric exposure per night. The median reference pattern must span
+at least 1% of the sky and have cosine similarity ≥0.75 to the target.
+At least two nights must each show ≥1% structure with similarity ≥0.50.
+After subtraction the target residual must span ≤2%. This check applies at
+every Galactic latitude, including fields with a bright Milky Way background.
+
+A `transparency` case can become `patchy_extinction` when the stars fade
+in the same cells where the sky brightens. After removing smooth quadratic
+gradients, the 5th-to-95th percentile spans must reach 3% in sky brightness
+and 0.20 mag in stellar zero point, with correlation ≤−0.80 across all 24
+measured cells. Against that field's own cell baselines, the third-worst
+cell must also lose at least 0.10 mag more than the median cell. This keeps
+uniform dimming in a field with a fixed stellar pattern out of this rejection.
 
 ```sh
 python3 review_archive_frames.py --workdir "$workdir" review --pass primary
@@ -669,7 +686,10 @@ the labels and sends an unlabelled automatic KEEP for another look when a
 primary-reviewed mate is bad, or when both nearest independent primary-reviewed
 uploads have only bad labels. Nearby evidence must share the target's camera
 and observing night, lie within 20 minutes and point within 30°. Each target
-gets its own visual decision.
+gets its own visual decision. A measured `patchy_extinction` rejection also
+supplies direct evidence for a mate and can supply one of the two nearby
+uploads. An upload with primary visual decisions keeps its human assessment
+for the nearby check.
 
 ```sh
 python3 review_archive_frames.py --workdir "$workdir" review --pass followup

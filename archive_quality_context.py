@@ -79,14 +79,31 @@ def contextual_verdicts(rows, labels, origins, measurements):
         name = measurement["frame"]
         positions[name] = pointing(measurement)
         eligibility[name] = measurement_result(measurement)
-    sources = defaultdict(list)
-    for name, upload, verdict, _, camera, _, _ in rows:
+    reviewed_uploads = defaultdict(list)
+    cloudy_uploads = defaultdict(list)
+    bad_mates = defaultdict(list)
+    patchy_frames = set()
+    for name, upload, verdict, reason, camera, _, details in rows:
         point = positions[name]
-        if (name in origins and labels.get(name) in ("good", "bad") and verdict == "REVIEW"
-                and eligibility[name].verdict == "KEEP" and point):
-            sources[camera, point.night, upload].append((point, name, labels[name]))
+        if not point or eligibility[name].verdict != "KEEP":
+            continue
+        key = camera, point.night, upload
+        label = labels.get(name, "none")
+        if name in origins and label in ("good", "bad"):
+            if verdict == "REVIEW":
+                reviewed_uploads[key].append((point, name, label))
+            # Refitting a field baseline can turn a reviewed bad mate into an automatic KEEP.
+            if label == "bad" and verdict in ("REVIEW", "KEEP"):
+                bad_mates[key].append(name)
+        elif (label == "none" and (verdict, reason) == ("REVIEW", "transparency")
+              and " cloud_sky_zp_corr=" in f" {details}"):
+            patchy_frames.add(name)
+            bad_mates[key].append(name)
+            cloudy_uploads[key].append((point, name, "bad"))
     neighborhoods = defaultdict(list)
-    for (camera, night, upload), members in sources.items():
+    # Additional clouds can prompt follow-up without a click. Keep the human
+    # assessment and its original pointing for uploads with primary reviews.
+    for (camera, night, upload), members in (cloudy_uploads | reviewed_uploads).items():
         point, name, _ = min(members)
         neighborhoods[camera, night].append((point.jd, upload, point, name, all(m[2] == "bad" for m in members)))
     times = {}
@@ -99,16 +116,21 @@ def contextual_verdicts(rows, labels, origins, measurements):
         geo = eligibility[name]
         point = positions[name]
         primary = f"primary={verdict}/{reason}"
-        if (label == "none" and geo.verdict == "KEEP" and point and verdict == "REVIEW"
-                and reason == "transparency" and " uniform_pair_mate=" in f" {details}"):
-            verdict, reason = "KEEP", "uniform_transparency_pair"
+        if label == "none" and geo.verdict == "KEEP" and point and verdict == "REVIEW":
+            metrics = f" {details}"
+            if name in patchy_frames:
+                verdict, reason = "REJECT", "patchy_extinction"
+            elif reason == "transparency" and " uniform_pair_mate=" in metrics:
+                verdict, reason = "KEEP", "uniform_transparency_pair"
+            elif reason == "sky_structure" and " matched_sky_nights=" in metrics:
+                verdict, reason = "KEEP", "repeated_sky_structure"
         if label == "bad":
             verdict, reason = "REJECT", "sorted_as_bad"
         elif label == "good" and geo.verdict == "KEEP":
             verdict, reason = "KEEP", "sorted_as_good"
         elif label == "none" and verdict == "KEEP" and point:
             group = camera, point.night
-            evidence = [n for _, n, decision in sources.get((*group, upload), ()) if decision == "bad"]
+            evidence = bad_mates.get((*group, upload), [])
             if evidence:
                 verdict, reason = "REVIEW", "reviewed_bad_mate"
             else:

@@ -281,6 +281,76 @@ def test_mild_uniform_pair_needs_registered_agreeing_exposures(workdir):
     assert rows[geometry_reject.name][2:4] == ["REJECT", "moon_separation"]
 
 
+def tile_pattern(level, amplitude=0):
+    return ",".join(str(level + amplitude * (-1) ** (x + y)) for y in range(4) for x in range(6))
+
+
+def spatial_frame(workdir, name, night, sky, zp, label=None, **overrides):
+    upload = "img_" + name
+    fields = dict(img_dir=upload, cells="6x4", cell_sky=sky, cell_zp_corr=zp,
+                  cell_found=",".join(["40/40"] * 24), cell_airmass=tile_pattern(1.5),
+                  center_airmass="1.5", center_ra="100", center_dec="5", center_alt="45",
+                  header_centalt="45", exptime="20", moon_sky_brightening="0", site_lon="0",
+                  jd=str(2461000.1 + night))
+    return frame(workdir, name, f"good_wcs_fd_images/{upload}", label, **(fields | overrides))
+
+
+def test_repeated_sky_structure_requires_registered_independent_nights(workdir):
+    flat_zp = tile_pattern(20)
+    for i in range(6):
+        night = i // 3
+        spatial_frame(workdir, f"ref{i}", night, tile_pattern(1000, 8), flat_zp)
+        # The median of a structured and a flat night can match by chance.
+        spatial_frame(workdir, f"single{i}", night, tile_pattern(1000, 16 * night), flat_zp, camera="SINGLE")
+    structured = tile_pattern(1000, 15)
+    accepted = spatial_frame(workdir, "matched", 2, structured, flat_zp)
+    waiting = [
+        spatial_frame(workdir, "too_early", 1, structured, flat_zp),
+        spatial_frame(workdir, "wrong_pointing", 2, structured, flat_zp, center_ra="101"),
+        spatial_frame(workdir, "wrong_exposure", 2, structured, flat_zp, exptime="30"),
+        spatial_frame(workdir, "high_airmass", 2, structured, flat_zp, center_airmass="2.1"),
+        spatial_frame(workdir, "invalid_airmass", 2, structured, flat_zp, center_airmass="1oops"),
+        spatial_frame(workdir, "missing_cell", 2, structured, flat_zp.replace("20", "NA", 1)),
+        spatial_frame(workdir, "opposite", 2, tile_pattern(1000, -15), flat_zp),
+        spatial_frame(workdir, "unsupported", 2, structured, flat_zp, camera="SINGLE"),
+    ]
+    classifier(workdir)
+    report, = (workdir / "frame_quality").glob("verdicts_*.tsv")
+    with report.open() as stream:
+        rows = {r[0]: r for r in csv.reader(stream, delimiter="\t")}
+    assert rows[accepted.name][2:4] == ["KEEP", "repeated_sky_structure"]
+    assert "matched_sky_supporting_nights=2" in rows[accepted.name][6]
+    assert "primary=REVIEW/sky_structure" in rows[accepted.name][6]
+    assert all(rows[p.name][2] == "REVIEW" for p in waiting)
+
+
+def test_cloud_rejection_requires_coincident_sky_and_stellar_structure(workdir):
+    for i in range(8):
+        spatial_frame(workdir, f"clear{i}", i // 3, tile_pattern(1000), tile_pattern(20))
+        spatial_frame(workdir, f"crowded{i}", i // 3, tile_pattern(1000, 40), tile_pattern(20, -0.14), camera="CROWDED")
+    sky = tile_pattern(1000, 40)
+    losses = tile_pattern(19.7, -0.14)
+    cloudy = spatial_frame(workdir, "patches", 4, sky, losses)
+    human = spatial_frame(workdir, "visual", 4, sky, losses, "good")
+    waiting = [
+        spatial_frame(workdir, "uniform_dust", 4, sky, tile_pattern(19.7)),
+        spatial_frame(workdir, "uniform_in_crowded_field", 4, sky, losses, camera="CROWDED"),
+        spatial_frame(workdir, "positive_correlation", 4, sky, tile_pattern(19.7, 0.14)),
+        spatial_frame(workdir, "weak_stellar_loss", 4, sky, tile_pattern(19.7, -0.04)),
+        spatial_frame(workdir, "smooth_sky", 4, tile_pattern(1000), losses),
+        spatial_frame(workdir, "unmeasured", 4, sky, "bad," + losses.split(",", 1)[1]),
+    ]
+    classifier(workdir)
+    report, = (workdir / "frame_quality").glob("verdicts_*.tsv")
+    with report.open() as stream:
+        rows = {r[0]: r for r in csv.reader(stream, delimiter="\t")}
+    assert rows[cloudy.name][2:4] == ["REJECT", "patchy_extinction"]
+    assert "cloud_sky_zp_corr=-1.0000" in rows[cloudy.name][6]
+    assert "primary=REVIEW/transparency" in rows[cloudy.name][6]
+    assert rows[human.name][2:4] == ["KEEP", "sorted_as_good"]
+    assert all(rows[p.name][2:4] == ["REVIEW", "transparency"] for p in waiting)
+
+
 def test_review_index_refreshes_after_measurement_replacement(workdir, monkeypatch):
     import review_archive_frames as review
 
@@ -323,6 +393,9 @@ def test_followup_uses_two_independent_primary_uploads_and_preserves_visual_deci
     add("target", "third", 0, "KEEP")
     add("uniform", "uniform_upload", 0, "REVIEW")
     rows[-1][-1] = "uniform_pair_mate=compatible"
+    add("repeated", "structured_upload", 0, "REVIEW")
+    rows[-1][3] = "sky_structure"
+    rows[-1][-1] = "matched_sky_nights=3"
     add("human", "fourth", -1, "KEEP", "good")
     add("distant", "fifth", 0, "KEEP", ra="80")
     add("late", "sixth", 80, "KEEP")
@@ -342,11 +415,50 @@ def test_followup_uses_two_independent_primary_uploads_and_preserves_visual_deci
     assert result["target"][2:4] == ("REVIEW", "nearby_bad_uploads")
     assert "review_evidence=a,b" in result["target"][6]
     assert result["uniform"][2:4] == ("REVIEW", "nearby_bad_uploads")
+    assert result["repeated"][2:4] == ("REVIEW", "nearby_bad_uploads")
     assert result["human"][3] == "sorted_as_good"
     assert all(result[name][2] == "KEEP" for name in ("distant", "late", "othercam"))
     add("mixed", "second", 12, "REVIEW", "good")
     origins.add("mixed")
     assert judged()["target"][2] == "KEEP"
     assert judged()["uniform"][2:4] == ("KEEP", "uniform_transparency_pair")
+    assert judged()["repeated"][2:4] == ("KEEP", "repeated_sky_structure")
     (tmp_path / "label_sources.tsv").write_text("2026-12-07\ta\tnone\tbad\t/samples/batch\n")
     assert "a" not in primary_review_origins(tmp_path)
+
+
+def test_measured_clouds_preserve_followup_without_a_click():
+    from archive_quality_context import contextual_verdicts
+
+    rows = []
+    measurements = []
+
+    def add(name, upload, minute, verdict, reason="clear", evidence=""):
+        rows.append((name, upload, verdict, reason, "A", "field", evidence))
+        measurements.append(dict(frame=name, status="OK", jd=2461000.5 + minute / 1440, center_ra=10,
+                                 center_dec=0, site_lon=0, center_alt=45, sun_alt=-30,
+                                 moon_separation=60, moon_sky_brightening=0))
+
+    add("cloud1", "one", -5, "REVIEW", "transparency", "cloud_sky_zp_corr=-0.91")
+    add("cloud2", "two", 8, "REVIEW", "transparency", "cloud_sky_zp_corr=-0.85")
+    add("direct", "one", -4, "KEEP")
+    add("nearby", "three", 0, "KEEP")
+    add("reviewed", "two", 9, "REVIEW", "sky_structure")
+    add("refitted", "four", 60, "KEEP")
+    add("refitted_mate", "four", 61, "KEEP")
+    labels = {"refitted": "bad"}
+    origins = {"refitted", "reviewed"}
+
+    def judge():
+        return {r[0]: r for r in contextual_verdicts(rows, labels, origins, measurements)}
+
+    before = judge()
+    assert before["direct"][3] == "reviewed_bad_mate" and "review_evidence=cloud1" in before["direct"][6]
+    assert before["nearby"][3] == "nearby_bad_uploads" and "review_evidence=cloud1,cloud2" in before["nearby"][6]
+    assert before["refitted_mate"][3] == "reviewed_bad_mate"
+    labels["reviewed"] = "good"
+    assert judge()["nearby"][2] == "KEEP"  # the second upload now has a human good review
+    labels["cloud1"] = "good"
+    after = judge()
+    assert after["cloud1"][2:4] == ("KEEP", "sorted_as_good")
+    assert after["direct"][2] == "KEEP"
