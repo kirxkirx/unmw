@@ -81,7 +81,7 @@ def test_reviewers_use_config_beside_scripts_from_another_directory(tmp_path, sa
 
     install = tmp_path / "installed unmw"
     install.mkdir()
-    for name in ("archive_quality_sample.py", "review_archive_frames.py", "nmw_coord_lib.py"):
+    for name in ("archive_quality_sample.py", "review_archive_frames.py", "archive_move_file.py", "nmw_coord_lib.py"):
         shutil.copyfile(SCRIPT.parent / name, install / name)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "local_config.sh").write_text("exit 1\n")

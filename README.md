@@ -620,6 +620,13 @@ with the sorter so charts can find staged, approved and rejected images.
 ./archive_frame_quality.sh --workdir "$workdir" --vast "$vast" --execute
 ```
 
+Both scripts first try a same-filesystem rename. When a copy is needed,
+they write each image or catalog to a temporary file on the destination drive,
+flush it, and publish it under its final name before removing the source.
+If the destination fills, the run reports an error and stops. Completed moves
+stay in place and the failed file stays at its source. Free space on the
+affected drive and rerun the same command to finish the upload.
+
 A frame needs elevation ≥15°, Moon separation ≥30° at the field centre,
 predicted Moon brightening ≤0.75 mag, and Sun altitude ≤−18°. These limits
 also apply to visual approvals. With Astropy and NumPy available, QA uses

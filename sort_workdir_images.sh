@@ -140,7 +140,7 @@ case "$LIMIT" in ''|*[!0-9]*) die "--limit needs a whole number" ;; esac
 if [ -n "$ONLY" ]; then
  case "$ONLY" in GOOD|NOREF|OTHER) ;; *) die "--only takes GOOD, NOREF or OTHER" ;; esac
 fi
-for cmd in find stat awk sort flock readlink mktemp mv; do
+for cmd in find stat awk sort flock readlink mktemp mv cp python3; do
  command -v "$cmd" >/dev/null 2>&1 || die "required command '$cmd' is not installed"
 done
 
@@ -217,11 +217,13 @@ SUMMARY_FILES=( "$WORKDIR"/*_summary.html )
 [ "$SUMMARY_DIR" = "$WORKDIR" ] || SUMMARY_FILES+=( "$SUMMARY_DIR"/*_summary.html )
 shopt -u nullglob
 [ ${#SUMMARY_FILES[@]} -gt 0 ] || die "no *_summary.html files in ${SEARCH_DIRS[*]} (pass --summary-dir)"
-INDEX=$(mktemp) || die "cannot create a temporary file"
-PLAN=$(mktemp) || die "cannot create a temporary file"
-LIST_GOOD=$(mktemp) || die "cannot create a temporary file"
-LIST_OTHER=$(mktemp) || die "cannot create a temporary file"
-trap 'rm -f "$INDEX" "$PLAN" "$LIST_GOOD" "$LIST_OTHER"' EXIT
+RUN_TMP=$(mktemp -d) || die "cannot create a temporary directory"
+trap 'rm -rf -- "$RUN_TMP"' EXIT
+INDEX="$RUN_TMP/index"
+PLAN="$RUN_TMP/plan"
+LIST_GOOD="$RUN_TMP/good"
+LIST_OTHER="$RUN_TMP/other"
+: > "$PLAN" || die "cannot create $PLAN"
 awk '
 /<tr>/ && /results_/ {
  line = $0
@@ -232,7 +234,7 @@ awk '
   c = line; sub(/.*<td>/, "", c); sub(/<\/td><\/tr>.*/, "", c); gsub(/\t/, " ", c)
   print r "\t" st "\t" c
  }
-}' "${SUMMARY_FILES[@]}" > "$INDEX"
+}' "${SUMMARY_FILES[@]}" > "$INDEX" || die "cannot build $INDEX"
 declare -A ROW_STATUS ROW_COMMENT
 while IFS=$'\t' read -r r st cm; do
  ROW_STATUS["$r"]="$st"
@@ -259,7 +261,7 @@ is_good_file() {
 classify() {
  local d="$1" name S newest bad_entry results st cm any_ok=0 any_noref=0 all_toomany=1 n_results=0 f size
  CAT=SKIP; REASON=""; N_GOOD=0; N_OTHER=0; B_GOOD=0; B_OTHER=0
- : > "$LIST_GOOD"; : > "$LIST_OTHER"
+ : > "$LIST_GOOD" && : > "$LIST_OTHER" || die "cannot create the file lists in $RUN_TMP"
  name=$(basename "$d")
  S="${name#img_}"
  if [ -z "$S" ] || [ "$S" = "$name" ]; then REASON="unexpected name"; return; fi
@@ -269,11 +271,11 @@ classify() {
  for sd in "${SEARCH_DIRS[@]}"; do
   if compgen -G "$sd/vast_*${S}*" >/dev/null; then REASON="vast_ working directory present (run in progress or crashed)"; return; fi
  done
- bad_entry=$(find "$d" -mindepth 1 ! -type f -print -quit 2>/dev/null)
+ bad_entry=$(find "$d" -mindepth 1 ! -type f -print -quit) || die "cannot inspect $d"
  if [ -n "$bad_entry" ]; then REASON="contains a subdirectory or a symlink ($(basename "$bad_entry"))"; return; fi
  # no file may be younger than the minimum age (the plate-solved files appear
  # while the run is still going)
- newest=$(find "$d" -mindepth 1 -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -n1)
+ newest=$(find "$d" -mindepth 1 -type f -printf '%T@\n' | sort -n | tail -n1) || die "cannot determine the age of $d"
  newest="${newest%.*}"
  if [ -z "$newest" ]; then REASON="empty directory"; return; fi
  if [ $((NOW - newest)) -lt $MIN_AGE_SEC ]; then REASON="modified less than $MIN_AGE_HOURS h ago"; return; fi
@@ -303,16 +305,20 @@ classify() {
   CAT=OTHER
  fi
  # file routing
+ (cd "$d" && find . -mindepth 1 -maxdepth 1 -type f -print0 | sort -z) > "$RUN_TMP/files" || die "cannot list files in $d"
  while IFS= read -r -d '' f; do
   f="${f#./}"
   size=$(stat -c %s -- "$d/$f") || { CAT=SKIP; REASON="cannot stat $f"; return; }
   if [ "$CAT" = GOOD ] && is_good_file "$f"; then
-   printf '%s\0' "$f" >> "$LIST_GOOD"; N_GOOD=$((N_GOOD + 1)); B_GOOD=$((B_GOOD + size))
+   printf '%s\0' "$f" >> "$LIST_GOOD" || die "cannot write $LIST_GOOD"
+   N_GOOD=$((N_GOOD + 1)); B_GOOD=$((B_GOOD + size))
   else
-   printf '%s\0' "$f" >> "$LIST_OTHER"; N_OTHER=$((N_OTHER + 1)); B_OTHER=$((B_OTHER + size))
+   printf '%s\0' "$f" >> "$LIST_OTHER" || die "cannot write $LIST_OTHER"
+   N_OTHER=$((N_OTHER + 1)); B_OTHER=$((B_OTHER + size))
   fi
- done < <(cd "$d" && find . -mindepth 1 -maxdepth 1 -type f -print0 | sort -z)
- if [ "$CAT" = GOOD ] && [ $N_GOOD -eq 0 ]; then
+ done < "$RUN_TMP/files"
+ # An interrupted GOOD upload can have only raw files left after staging.
+ if [ "$CAT" = GOOD ] && [ $N_GOOD -eq 0 ] && [ ! -d "$DEST_GOOD/$name" ]; then
   CAT=OTHER; REASON="status OK but no wcs_fd_ images in the directory! $REASON"
  fi
 }
@@ -333,10 +339,11 @@ count_placed() {
 }
 N_IMG=0
 N_SEL=0
+find "$WORKDIR" -mindepth 1 -maxdepth 1 -type d -name 'img_*' -print0 | sort -z > "$RUN_TMP/uploads" || die "cannot list uploads in $WORKDIR"
 while IFS= read -r -d '' d; do
  N_IMG=$((N_IMG + 1))
  classify "$d"
- printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(basename "$d")" "$CAT" "$N_GOOD" "$B_GOOD" "$N_OTHER" "$B_OTHER" "$REASON" >> "$PLAN"
+ printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(basename "$d")" "$CAT" "$N_GOOD" "$B_GOOD" "$N_OTHER" "$B_OTHER" "$REASON" >> "$PLAN" || die "cannot write $PLAN"
  CNT[$CAT]=$(( ${CNT[$CAT]} + 1 ))
  case "$CAT" in
   GOOD) BYTES[GOOD_good]=$(( ${BYTES[GOOD_good]} + B_GOOD )); BYTES[GOOD_other]=$(( ${BYTES[GOOD_other]} + B_OTHER )) ;;
@@ -354,7 +361,7 @@ while IFS= read -r -d '' d; do
    OTHER) count_placed "$DEST_OTHER" "$N_OTHER" "$B_OTHER" ;;
   esac
  fi
-done < <(find "$WORKDIR" -mindepth 1 -maxdepth 1 -type d -name 'img_*' -print0 | sort -z)
+done < "$RUN_TMP/uploads"
 
 gib() { awk -v b="$1" 'BEGIN { printf "%.1f GiB", b / 1073741824 }'; }
 
@@ -401,7 +408,8 @@ if [ $EXECUTE -eq 0 ]; then
  else
   PLAN_COPY="${TMPDIR:-/tmp}/sort_workdir_images_plan_${RUN_STAMP}.tsv"
  fi
- cp "$PLAN" "$PLAN_COPY" 2>/dev/null && echo "plan written to $PLAN_COPY (name, category, n_good, bytes_good, n_other, bytes_other, reason)"
+ cp "$PLAN" "$PLAN_COPY" || die "cannot save the plan to $PLAN_COPY"
+ echo "plan written to $PLAN_COPY (name, category, n_good, bytes_good, n_other, bytes_other, reason)"
  list_destinations
  exit 0
 fi
@@ -427,8 +435,8 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" | tee -a "$LOG"; }
 # the files moved until then went
 stop() { log "STOP: $*"; list_destinations; exit 2; }
 printf 'time\tcategory\timg_dir\tfile\tbytes\tdestination\tsource\tstatus\n' > "$MANIFEST" || die "cannot create $MANIFEST"
-cp "$PLAN" "$LOG_DIR/plan_${RUN_STAMP}.tsv"
-log "start: workdir=$WORKDIR good=$DEST_GOOD noref=$DEST_NOREF other=$DEST_OTHER min_age=${MIN_AGE_HOURS}h limit=$LIMIT only=${ONLY:-all} keep_catalogs=$KEEP_CATALOGS user=$(id -un)"
+cp "$PLAN" "$LOG_DIR/plan_${RUN_STAMP}.tsv" || stop "cannot save the plan in $LOG_DIR"
+log "start: workdir=$WORKDIR good=$DEST_GOOD noref=$DEST_NOREF other=$DEST_OTHER min_age=${MIN_AGE_HOURS}h limit=$LIMIT only=${ONLY:-all} keep_catalogs=$KEEP_CATALOGS user=$(id -un)" || stop "cannot write $LOG"
 
 # move_files <category> <img name> <src dir> <dest root> <NUL list of names>
 # Moves the listed files of <src dir> into <dest root>/<img name>/, never
@@ -452,13 +460,15 @@ move_files() {
    status=error
   elif [ -e "$dest/$f" ] || [ -L "$dest/$f" ]; then
    status=conflict
-  elif ! mv -nT -- "$src/$f" "$dest/$f" || [ -e "$src/$f" ] || [ -L "$src/$f" ] || [ ! -f "$dest/$f" ] || [ -L "$dest/$f" ]; then
+  elif ! python3 "$SCRIPTDIR/archive_move_file.py" "$src/$f" "$dest/$f"; then
    status=error
+  fi
+  if [ "$status" = moved ]; then
+   case "$size" in ''|*[!0-9]*) size=0 ;; esac
+   count_placed "$4" 1 "$size"
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$cat" "$name" "$f" "$size" "$dest" "$src" "$status" >> "$MANIFEST" || stop "cannot update $MANIFEST"
   [ "$status" = moved ] || stop "$status: $src/$f -> $dest/$f - inspect and rerun"
-  case "$size" in ''|*[!0-9]*) size=0 ;; esac
-  count_placed "$4" 1 "$size"
  done < "$list"
 }
 
@@ -472,10 +482,10 @@ while IFS=$'\t' read -r name cat _rest; do
  # judge the directory again right before touching it
  classify "$d"
  if [ "$CAT" != "$cat" ]; then
-  log "skip $name: changed since the plan was made ($cat -> $CAT: $REASON)"
+  log "skip $name: changed since the plan was made ($cat -> $CAT: $REASON)" || stop "cannot write $LOG"
   continue
  fi
- log "$CAT $name: $N_GOOD good file(s) $(gib $B_GOOD), $N_OTHER other file(s) $(gib $B_OTHER) - $REASON"
+ log "$CAT $name: $N_GOOD good file(s) $(gib $B_GOOD), $N_OTHER other file(s) $(gib $B_OTHER) - $REASON" || stop "cannot write $LOG"
  case "$CAT" in
   GOOD)
    move_files GOOD "$name" "$d" "$DEST_GOOD" "$LIST_GOOD"
@@ -490,6 +500,6 @@ while IFS=$'\t' read -r name cat _rest; do
  rmdir "$d" || stop "cannot remove the emptied directory $d"
  N_DONE=$((N_DONE + 1))
 done < "$PLAN"
-log "done: $N_DONE directories moved; manifest $MANIFEST"
+log "done: $N_DONE directories moved; manifest $MANIFEST" || stop "cannot write $LOG"
 list_destinations
 exit 0

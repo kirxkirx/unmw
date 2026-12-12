@@ -17,6 +17,7 @@ import sys
 import tempfile
 from typing import NamedTuple
 
+from archive_move_file import move_file
 from nmw_coord_lib import read_config_vars
 
 
@@ -145,10 +146,24 @@ def timestamp():
 
 
 def record_label(stream, labels, frame, label):
-    if labels.get(frame, "none") != label:
-        stream.write(f"{frame}\t{label}\t{timestamp()}\n")
-        stream.flush()
-        labels[frame] = label
+    if labels.get(frame, "none") == label:
+        return
+    # Under the archive lock, a short append on a full disk can be rolled
+    # back before another decision or frame move uses this ledger.
+    fd = stream.fileno()
+    end = os.fstat(fd).st_size
+    row = f"{frame}\t{label}\t{timestamp()}\n".encode(stream.encoding)
+    try:
+        while row:
+            written = os.write(fd, row)
+            if not written:
+                raise OSError(f"Could not append a label to {stream.name}")
+            row = row[written:]
+        os.fsync(fd)
+    except OSError:
+        os.ftruncate(fd, end)
+        raise
+    labels[frame] = label
 
 
 @contextmanager
@@ -183,10 +198,7 @@ def move_frame(source, destination):
         return
     if os.path.lexists(destination):
         raise ArchiveError(f"Destination already exists: {destination}")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["mv", "-nT", "--", source, destination], check=True)
-    if os.path.lexists(source) or not is_frame(destination):
-        raise ArchiveError(f"Move did not complete: {source} -> {destination}")
+    move_file(source, destination)
 
 
 def quality_paths(quality, pattern):
@@ -239,8 +251,9 @@ def import_labels(quality, directory):
             if label not in ("good", "bad") or not is_frame_name(frame):
                 raise ArchiveError(f"Invalid sample decision for {frame}")
             if latest.get(frame) != label:
-                history.writerow((timestamp(), frame, labels.get(frame, "none"), label, source))
+                previous = labels.get(frame, "none")
                 record_label(ledger, labels, frame, label)
+                history.writerow((timestamp(), frame, previous, label, source))
     print(f"Read {len(decisions)} sample decisions from {directory}")
 
 

@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from archive_move_file import move_file
 from review_archive_frames import (
     AWAITING_MEASUREMENT, ArchiveError, FRAME_GLOB, Geometry, MISSING_GEOMETRY, archive_lock,
     filename_component, is_frame, is_frame_name, measurement_result, measurement_rows,
@@ -243,10 +244,7 @@ def move_transfer(entry):
     else:
         if not source.is_file() or source.is_symlink() or os.path.lexists(destination):
             raise ArchiveError(f"Catalog move conflicts with a source or destination: {source} -> {destination}")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["mv", "-nT", "--", source, destination], check=True)
-        if os.path.lexists(source) or not destination.is_file() or destination.is_symlink():
-            raise ArchiveError(f"Catalog move did not complete: {source} -> {destination}")
+        move_file(source, destination)
 
 
 def apply_transfer(entry, ledger, labels):
@@ -288,7 +286,7 @@ def write_plan(path, transfers, execute, quality, labels, apply_visual):
                 except (OSError, ArchiveError, subprocess.CalledProcessError) as exc:
                     status = "error"
                     failed = True
-                    print(f"ERROR: {exc}", file=sys.stderr)
+                    print(f"ERROR processing {entry.source} -> {entry.destination}: {exc}", file=sys.stderr)
                     details = f"{details} {exc}".strip()
             writer.writerow((timestamp(), entry.source.name, entry.source.parent, entry.destination.parent,
                              entry.result.verdict, entry.result.reason, status, details))

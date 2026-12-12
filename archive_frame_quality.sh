@@ -186,7 +186,7 @@ done
 if [ -n "$LABEL_SAMPLE_DIR" ]; then
  [[ "$LABEL_SAMPLE_N" =~ ^[0-9]+$ ]] && [ "$LABEL_SAMPLE_N" -ge 3 ] || die "--make-label-sample wants DIR and a number of frames (3 or more)"
 fi
-for cmd in python3 awk sort flock readlink mv xargs; do
+for cmd in python3 awk sort flock readlink mv cp xargs; do
  command -v "$cmd" >/dev/null 2>&1 || die "required command '$cmd' is not installed"
 done
 
@@ -259,12 +259,12 @@ review_tool effective-labels > "$WORK_TMP/labels.tsv" || exit 2
 
 ##### Measure the new frames #####
 queue_tool discover --with-upload > "$WORK_TMP/uploads.tsv" || exit 2
-cut -f1 "$WORK_TMP/uploads.tsv" > "$WORK_TMP/to_measure.txt"
+cut -f1 "$WORK_TMP/uploads.tsv" > "$WORK_TMP/to_measure.txt" || exit 2
 if [ "$LIMIT" -gt 0 ]; then
- head -n "$LIMIT" "$WORK_TMP/to_measure.txt" > "$WORK_TMP/to_measure_limited.txt"
- mv "$WORK_TMP/to_measure_limited.txt" "$WORK_TMP/to_measure.txt"
+ head -n "$LIMIT" "$WORK_TMP/to_measure.txt" > "$WORK_TMP/to_measure_limited.txt" || exit 2
+ mv "$WORK_TMP/to_measure_limited.txt" "$WORK_TMP/to_measure.txt" || exit 2
 fi
-N_TO_MEASURE=$(wc -l < "$WORK_TMP/to_measure.txt" | tr -d ' ')
+N_TO_MEASURE=$(wc -l < "$WORK_TMP/to_measure.txt" | tr -d ' ') || exit 2
 log "$N_TO_MEASURE new or incomplete frames to measure ($JOBS at a time)"
 
 # Measure one frame; the line goes to PENDING_DIR first, so an interrupted run loses nothing
@@ -332,7 +332,7 @@ if [ "$N_TO_MEASURE" -gt 0 ]; then
   --input "$WORK_TMP/to_measure.txt" --uploads "$WORK_TMP/uploads.tsv" --pending "$PENDING_DIR" > "$WORK_TMP/stellar.txt" || exit 2
  # Recover the original upload even after a file has moved to a flat quarantine folder.
  awk -F'\t' 'FILENAME == ARGV[1] {img[$1]=$2; next} {printf "%s%c%s%c", $0, 0, img[$0], 0}' \
-  "$WORK_TMP/uploads.tsv" "$WORK_TMP/stellar.txt" > "$WORK_TMP/stellar.args"
+  "$WORK_TMP/uploads.tsv" "$WORK_TMP/stellar.txt" > "$WORK_TMP/stellar.args" || exit 2
  # Each worker expands its positional arguments.
  # shellcheck disable=SC2016
  xargs -0 -r -P "$JOBS" -n 2 bash -c 'measure_one_frame "$1" "$2"' _ < "$WORK_TMP/stellar.args" || MEASUREMENT_EXIT=2
@@ -429,7 +429,7 @@ BEGIN {
 
 # The extinction coefficient of every camera: a straight line through the clear-sky upper
 # envelope (the BASELINE_PERCENTILE of the raw cell zero points) of the airmass bins
-percentiles < "$WORK_TMP/kfit_samples.tsv" > "$WORK_TMP/kfit_bins.tsv"
+percentiles < "$WORK_TMP/kfit_samples.tsv" > "$WORK_TMP/kfit_bins.tsv" || exit 2
 awk -F'\t' -v min_cells="$KFIT_MIN_CELLS_PER_BIN" -v min_bins="$KFIT_MIN_BINS" -v min_span="$KFIT_MIN_AIRMASS_SPAN" -v kmin="$KFIT_MIN_K" -v kmax="$KFIT_MAX_K" '
 $1 == "KFIT" && $3 >= min_cells + 0 { zp[$2] = $5 }
 $1 == "KFITX" { xm[$2] = $4 }
@@ -450,7 +450,7 @@ END {
   if (k > kmax + 0) k = kmax + 0
   printf "%s\t%.4f\t%d\t%.2f\t%.2f\n", cam, k, nb[cam], lo[cam], hi[cam]
  }
-}' "$WORK_TMP/kfit_bins.tsv" > "$WORK_TMP/kfit.tsv"
+}' "$WORK_TMP/kfit_bins.tsv" > "$WORK_TMP/kfit.tsv" || exit 2
 
 # Pass 2: the zero points corrected with the fitted extinction coefficient (the median of the
 # cells for the frame), the airmass-corrected limiting magnitude and the found fractions of
@@ -505,7 +505,7 @@ BEGIN {
  }
  print frame, $2, camera, field, $5, $6, $7, zp, lim, $9, $10, $11, $12, $13, lab, cells, found, sprintf("%.4f", k), $22, $23, $24, $25, $15, $26, $27, $28, $29, $30, $31
 }' "$WORK_TMP/frames_raw.tsv" > "$WORK_TMP/frames.tsv" || die "could not fit field measurements"
-percentiles < "$WORK_TMP/samples.tsv" > "$WORK_TMP/baselines.tsv"
+percentiles < "$WORK_TMP/samples.tsv" > "$WORK_TMP/baselines.tsv" || exit 2
 
 # Pass 3: the verdicts. verdicts.tsv: frame, img_dir, verdict, reason, camera, field, details
 # frames.tsv: 1 frame 2 img_dir 3 camera 4 field 5 status 6 sun_alt 7 moon_brightening 8 zp_corr
@@ -827,7 +827,7 @@ END {
    print status " " c " " cl " sky " med[c "|" cl] " ADU/s vs dark " med[c "|dark"] " ADU/s"
   }
  }
-}' "$WORK_TMP/baselines.tsv")
+}' "$WORK_TMP/baselines.tsv") || exit 2
 echo "$SKY_CHECK" | grep -v '^$' | sed 's/^/check: sky: /'
 if echo "$SKY_CHECK" | grep -q '^FAILED'; then
  SANITY_FAILED=1
@@ -843,7 +843,7 @@ END {
   if (frac < min_frac + 0) status = "FAILED"
   printf "%s %s %d of %d frames within %s deg of CENTALT\n", status, c, good[c], n[c], maxdiff
  }
-}' "$WORK_TMP/frames.tsv")
+}' "$WORK_TMP/frames.tsv") || exit 2
 echo "$ALT_CHECK" | grep -v '^$' | sed 's/^/check: altitude: /'
 if echo "$ALT_CHECK" | grep -q '^FAILED'; then
  SANITY_FAILED=1

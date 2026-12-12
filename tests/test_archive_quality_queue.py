@@ -1,4 +1,5 @@
 import csv
+import errno
 import fcntl
 from pathlib import Path
 import subprocess
@@ -125,6 +126,58 @@ def test_sort_refuses_shared_lock_and_leaves_conflict_source(workdir):
     with manifest.open(newline="") as stream:
         move, = csv.DictReader(stream, delimiter="\t")
     assert move["status"] == "conflict"
+
+
+def test_sort_only_good_resumes_after_the_solved_files_have_moved(workdir):
+    add_processed_upload(workdir)
+    source = workdir / UPLOAD
+    solved = put(source / "wcs_fd_done.fits")
+    raw = put(source / "raw.fits", "original")
+    other = put(workdir / "other_images_to_delete" / UPLOAD / raw.name, "existing")
+    args = ("--execute", "--only", "GOOD")
+    assert sort(workdir, *args, check=False).returncode == 2
+    staged = workdir / "frame_quality" / "review" / UPLOAD / solved.name
+    assert staged.is_file() and raw.is_file() and other.read_text() == "existing"
+
+    other.unlink()
+    sort(workdir, *args)
+    assert other.read_text() == "original" and not source.exists()
+    assert staged.is_file()
+
+
+def test_reconcile_retries_catalog_after_its_frame_was_archived(workdir, tmp_path, monkeypatch):
+    import archive_quality_queue as queue
+
+    stage = workdir / "frame_quality" / "review" / UPLOAD
+    first = put(stage / "wcs_fd_a.fits", "first image")
+    catalog = put(stage / "fd_a.fits.cat", "first catalog")
+    later = put(stage / "wcs_fd_b.fits", "later image")
+    for frame in (first, later):
+        measure(workdir, frame)
+    cache = verdicts(tmp_path / "verdicts.tsv", [(f, "KEEP", "clear", "") for f in (first, later)])
+    arguments = ("--verdicts", cache, "--execute")
+    failed = tmp_path / "failed.tsv"
+    archive = workdir / "good_wcs_fd_images" / UPLOAD
+
+    def full_on_catalog(source, destination):
+        assert source == catalog
+        raise OSError(errno.ENOSPC, "No space left on device", destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(queue, "move_file", full_on_catalog)
+        fault.setattr(sys, "argv", ["queue", "reconcile", "--workdir", str(workdir), "--plan", str(failed),
+                                    *map(str, arguments)])
+        assert queue.main() == 2
+    assert {name: row["status"] for name, row in plan_rows(failed).items()} == {
+        first.name: "moved", catalog.name: "error", later.name: "not_moved",
+    }
+    assert (archive / first.name).read_text() == "first image"
+    assert catalog.is_file() and later.is_file()
+
+    command(workdir, "reconcile", *arguments, "--plan", tmp_path / "retry.tsv")
+    assert (archive / catalog.name).read_text() == "first catalog"
+    assert (archive / later.name).read_text() == "later image"
+    assert not list(stage.iterdir())
 
 
 def test_discovery_follows_links_and_retries_only_incomplete_measurements(workdir, tmp_path):

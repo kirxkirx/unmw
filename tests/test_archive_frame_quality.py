@@ -1,5 +1,7 @@
 import csv
+import errno
 import fcntl
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -66,6 +68,34 @@ def frame(workdir, suffix, folder, label=None, **fields):
 def effective_label(workdir, name):
     labels = (workdir / "frame_quality" / "labels.txt").read_text().splitlines()
     return {row.split("\t")[0]: row.split("\t")[1] for row in labels}.get(name, "none")
+
+
+def test_full_label_ledger_keeps_visual_decision_staged(workdir, monkeypatch):
+    import review_archive_frames as review
+
+    quality = workdir / "frame_quality"
+    archive = workdir / "good_wcs_fd_images"
+    source = frame(workdir, "clicked", "frame_quality/review/clouds/good")
+    ledger = quality / "labels.txt"
+    history = "wcs_fd_previous.fits\tgood\t2026-12-01\n"
+    ledger.write_text(history)
+    write = os.write
+
+    def partial_append(fd, data):
+        if os.fstat(fd).st_size == len(history):
+            return write(fd, data[:8])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "write", partial_append)
+        with pytest.raises(OSError, match="No space left"):
+            review.apply_labels(archive, quality, True)
+    assert ledger.read_text() == history
+    assert source.is_file() and not (archive / "img_test" / source.name).exists()
+
+    review.apply_labels(archive, quality, True)
+    assert (archive / "img_test" / source.name).is_file()
+    assert effective_label(workdir, source.name) == "good"
 
 
 def test_geometry_cutoffs_override_visual_acceptance_in_regular_run(workdir):

@@ -47,7 +47,7 @@ Options +ExecCGI
     Require all denied
 </FilesMatch>
 
-<FilesMatch "^(review_archive_frames|archive_geometry_precheck|archive_quality_(context|queue|sample))\.py$">
+<FilesMatch "^(review_archive_frames|archive_move_file|archive_geometry_precheck|archive_quality_(context|queue|sample))\.py$">
     Require all denied
 </FilesMatch>
 
