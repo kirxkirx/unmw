@@ -896,8 +896,8 @@ Install runtime requirements and `requirements-test.txt` into a **user-owned
 virtual environment**. Run `python -m pytest` (not just `test_python.py`) as a
 non-root user. Apache plus its CGI/authentication modules, `htpasswd`, `rar`,
 `unrar`, `default.sfx`, `unzip` and `file` are required for the full suite.
-`bash tests/install_rar.sh /tmp/unmw-rar-tools-NEW` installs a pinned,
-SHA256-verified RAR bundle privately; add its `rar/` directory to `PATH`.
+`bash tests/install_rar.sh /tmp/unmw-rar-tools-NEW` installs the newest RAR
+release from rarlab.com privately; add its `rar/` directory to `PATH`.
 `rarfile` remains optional: install it to test that backend, or leave it absent
 to exercise the native fallback throughout the complete suite.
 
@@ -939,9 +939,11 @@ CGI subprocess data or branch data disappears; the percentage is reported, not
 yet enforced as a minimum. This is not complete scientific-path coverage.
 
 The separate scientific suite retains the existing 3.9/3.11/3.12/3.13 matrix
-and uses remote plate-solving/catalog services. VaST and sthttpd revisions and
-the RAR bundle are pinned in `tests/dependencies.env`, together with the SHA256
-of the camera archive and of the large legacy nova dataset. Both archives are
+and uses remote plate-solving/catalog services. It uses the latest VaST and
+sthttpd (the default branch on GitHub) and the newest RAR release, as a new
+deployment would; the commits tested are recorded in `vast-revision.txt` and
+`sthttpd-revision.txt` among the results. `tests/dependencies.env` keeps the
+SHA256 of the camera archive and of the large legacy nova dataset. Both archives are
 downloaded by `tests/fetch_fixture.sh`, which accepts a file only from the first
 mirror that serves the pinned content (an HTTP error page or a wrong checksum
 means the next mirror, never a saved archive). The dataset's checksum is also

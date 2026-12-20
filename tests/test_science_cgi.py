@@ -133,7 +133,7 @@ def test_http_probe_refuses_deployment_directory(tmp_path):
 def test_science_cgi_preflight_precedes_expensive_processing():
     script = (Path(__file__).resolve().parents[1] / 'unmw_selftest.sh').read_text()
     assert script.index('science_cgi.py" configure') < script.index('./autogen.sh')
-    assert script.index('science_cgi.py" check') < script.index('git init vast')
+    assert script.index('science_cgi.py" check') < script.index('git clone --depth 1 https://github.com/kirxkirx/vast.git')
 
 
 def test_science_helper_refuses_cgi_invocation(tmp_path):

@@ -3543,7 +3543,8 @@ def test_rar_technical_listing_parser_bounds_and_header():
 
     def member(name, kind=b'File'):
         return [b'        Name: ' + name + b'\n', b'        Type: ' + kind + b'\n', b'\n']
-    lines = head + member(b'a.fits') + member(b'sub', b'Directory') + member(b'l.fits', b'Unix symbolic link')
+    lines = head + member(b'a.fits') + member(b'sub', b'Directory') + member(b'l.fits', b'Unix symbolic link') + member(b'QO', b'Service')
+    # the service record that RAR 7.30 lists is not a member
     assert up._parse_rar_technical_listing(iter(lines), 'Archive: x.rar') == (
         [['a.fits', False, False], ['sub', True, False], ['l.fits', False, True]], True)
     # no 'Archive:' line naming the file: not understood, no verdict on it
@@ -3928,8 +3929,8 @@ def _rar_fields(name, kind='File', size=100, packed=100):
     return [('Name', name), ('Type', kind), ('Size', str(size)), ('Packed size', str(packed))]
 
 
-@pytest.mark.parametrize('case', ['valid', 'directory', 'symlink', 'hardlink', 'copy',
-                                 'encrypted', 'negative_size', 'missing_size', 'duplicate_size',
+@pytest.mark.parametrize('case', ['valid', 'directory', 'service', 'service_listed', 'symlink', 'hardlink',
+                                 'copy', 'encrypted', 'negative_size', 'missing_size', 'duplicate_size',
                                  'duplicate_type', 'mismatch', 'blank_name', 'line_injection',
                                  'expansion', 'ratio', 'zero_packed'])
 def test_rar_binary_validates_types_sizes_and_unambiguous_names(monkeypatch, case):
@@ -3937,6 +3938,9 @@ def test_rar_binary_validates_types_sizes_and_unambiguous_names(monkeypatch, cas
     records = [_rar_fields('a.fits'), _rar_fields('b.fits')]
     if case == 'directory':
         records += [_rar_fields('night', 'Directory', 0, 0)]
+    elif case in ('service', 'service_listed'):
+        # RAR 7.30 'lt' lists the quick open record of a larger archive
+        records += [_rar_fields('QO', 'Service', 163, 163)]
     elif case in ('symlink', 'hardlink', 'copy'):
         records += [_rar_fields('link.fits', {'symlink': 'Unix symbolic link',
                                              'hardlink': 'Hard link', 'copy': 'File reference'}[case])]
@@ -3958,7 +3962,9 @@ def test_rar_binary_validates_types_sizes_and_unambiguous_names(monkeypatch, cas
         records[0][2] = ('Size', '1000000')
     elif case == 'zero_packed':
         records = [_rar_fields('a.fits', size=1000, packed=0), _rar_fields('b.fits', size=1000, packed=0)]
-    bare = [(record[0][1] + '\n').encode('utf-8') for record in records]
+    # 'lb' lists no service record; one it does list is a file in disguise
+    bare = [(record[0][1] + '\n').encode('utf-8') for record in records
+            if case == 'service_listed' or record[1][1] != 'Service']
     if case == 'mismatch':
         bare[0] = b'different.fits\n'
     technical = _technical_listing('night.rar', records)
@@ -3966,7 +3972,7 @@ def test_rar_binary_validates_types_sizes_and_unambiguous_names(monkeypatch, cas
     technical = b''.join(technical).splitlines(keepends=True)
     monkeypatch.setattr(up, '_rar_listing_lines', lambda path, mode: bare if mode == 'lb' else technical)
     result = up.check_archive_contents('night.rar')
-    assert result[0] is (case in ('valid', 'directory')), result
+    assert result[0] is (case in ('valid', 'directory', 'service')), result
 
 
 @pytest.mark.parametrize('scenario', ['bytes', 'line', 'members', 'timeout', 'exit_error'])

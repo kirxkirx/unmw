@@ -748,18 +748,22 @@ def _parse_rar_technical_listing(lines, header: str):
     'Archive:' line never comes: a listing not understood here.
     """
     members = []
+    services = set()  # service records (RAR 7.30+ lists them): not members
+
+    def files():
+        return [member for i, member in enumerate(members) if i not in services]
     started = in_name = blank = False
     types = 0
     for count, raw in enumerate(lines):
         if count > 20 * MAX_ARCHIVE_MEMBERS:
-            return (members, False) if started else None
+            return (files(), False) if started else None
         line = raw[:-1] if raw.endswith(b'\n') else raw
         line = line.decode('utf-8', 'replace')
         if not started:
             started = line == header
         elif line.startswith('        Name: '):
             if len(members) == MAX_ARCHIVE_MEMBERS or not blank or (members and types != 1):
-                return members, False
+                return files(), False
             members.append([line[len('        Name: '):], False, False])
             in_name = True
             types = 0
@@ -768,15 +772,17 @@ def _parse_rar_technical_listing(lines, header: str):
         elif members:
             is_type = line.startswith('        Type: ')
             if in_name and not is_type:
-                return members, False
+                return files(), False
             if is_type:
                 types += 1
                 kind = line[len('        Type: '):].strip().lower()
                 members[-1][1] = kind == 'directory'
                 members[-1][2] = 'symbolic link' in kind or 'junction' in kind
+                if kind == 'service':
+                    services.add(len(members) - 1)
             in_name = False
         blank = line == ''
-    return (members, not members or types == 1) if started else None
+    return (files(), not members or types == 1) if started else None
 
 
 def rar_members_via_binary(filepath: str):
@@ -825,10 +831,18 @@ def _parse_rar_validation_listing(lines, filepath):
     def finish_record():
         if not record:
             return
-        if len(members) >= MAX_ARCHIVE_MEMBERS:
-            raise RarValidationError('Too many files in archive')
         name = record['Name']
         kind = record.get('Type')
+        if kind == 'Service':
+            # RAR 7.30 and later list the service records of an archive in
+            # 'lt' as well: quick open information ('QO', which rar adds for
+            # larger files, so camera archives have it), a comment, a
+            # recovery record. They are not files: 'rar e' does not extract
+            # them, and 'lb' does not list them, so a file that tried to pass
+            # for one would still fail the cross-check of the names.
+            return
+        if len(members) >= MAX_ARCHIVE_MEMBERS:
+            raise RarValidationError('Too many files in archive')
         if kind not in ('File', 'Directory'):
             # The tolerant forensic parser already identifies symlinks.
             # Attach other unsupported types' names for the private log;

@@ -358,7 +358,8 @@ echo "Let's test with sthttpd HTTP server"
 
 if [ ! -d sthttpd ];then
  echo "Get sthttpd"
- git init sthttpd && git -C sthttpd remote add origin https://github.com/blueness/sthttpd.git && git -C sthttpd fetch --depth 1 origin "$UNMW_TEST_STHTTPD_REVISION" && git -C sthttpd checkout --detach FETCH_HEAD
+ # The latest sthttpd; the commit used is recorded in sthttpd-revision.txt
+ git clone --depth 1 https://github.com/blueness/sthttpd.git sthttpd
  if [ $? -ne 0 ];then
   echo "$0 test error: cannot git clone sthttpd"
   exit 1
@@ -457,14 +458,14 @@ echo "sthttpd PID after starting it is $STHTTPD_SERVER_PID"
 # A shell-only `which python3`/`rar` check cannot catch a reset CGI environment.
 python3 "$SCRIPTDIR/tests/science_cgi.py" check "$SCRIPTDIR" "$UNMW_FREE_PORT" || exit 1
 
-# This is always a fresh private test tree. Fetch the recorded revision, not
-# the moving upstream HEAD (which made old test results irreproducible).
+# This is always a fresh private test tree, with the latest VaST: unmw has to
+# work with the VaST that a deployment installs now, and a pinned old VaST
+# went on failing after an outside service changed (CBAT moved to https on
+# 2026-12-17, and only the newer VaST follows that). The commit tested is
+# recorded in vast-revision.txt.
 cd "$UPLOADS_DIR" || exit 1
-git init vast || exit 1
+git clone --depth 1 https://github.com/kirxkirx/vast.git vast || exit 1
 cd vast || exit 1
-git remote add origin https://github.com/kirxkirx/vast.git || exit 1
-git fetch --depth 1 origin "$UNMW_TEST_VAST_REVISION" || exit 1
-git checkout --detach FETCH_HEAD || exit 1
 git rev-parse HEAD > "$UPLOADS_DIR/vast-revision.txt"
 make || exit 1
 lib/update_offline_catalogs.sh all || exit 1
