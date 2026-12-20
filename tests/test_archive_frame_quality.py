@@ -325,18 +325,26 @@ def test_repeated_sky_structure_requires_registered_independent_nights(workdir):
 
 
 def test_cloud_rejection_requires_coincident_sky_and_stellar_structure(workdir):
+    def gradient_with_patches(amplitude):
+        # The smooth gradient contributes to the field-relative loss, but drops
+        # out of the residual span used to detect coincident patches.
+        return ",".join(str(19.7 + 0.05 * (x - 2.5) - amplitude * (-1) ** (x + y))
+                        for y in range(4) for x in range(6))
+
     for i in range(8):
         spatial_frame(workdir, f"clear{i}", i // 3, tile_pattern(1000), tile_pattern(20))
         spatial_frame(workdir, f"crowded{i}", i // 3, tile_pattern(1000, 40), tile_pattern(20, -0.14), camera="CROWDED")
     sky = tile_pattern(1000, 40)
     losses = tile_pattern(19.7, -0.14)
     cloudy = spatial_frame(workdir, "patches", 4, sky, losses)
+    moderate = spatial_frame(workdir, "moderate", 4, sky, gradient_with_patches(0.075))
     human = spatial_frame(workdir, "visual", 4, sky, losses, "good")
     waiting = [
         spatial_frame(workdir, "uniform_dust", 4, sky, tile_pattern(19.7)),
         spatial_frame(workdir, "uniform_in_crowded_field", 4, sky, losses, camera="CROWDED"),
         spatial_frame(workdir, "positive_correlation", 4, sky, tile_pattern(19.7, 0.14)),
         spatial_frame(workdir, "weak_stellar_loss", 4, sky, tile_pattern(19.7, -0.04)),
+        spatial_frame(workdir, "weak_patches", 4, sky, gradient_with_patches(0.05)),
         spatial_frame(workdir, "smooth_sky", 4, tile_pattern(1000), losses),
         spatial_frame(workdir, "unmeasured", 4, sky, "bad," + losses.split(",", 1)[1]),
     ]
@@ -347,6 +355,8 @@ def test_cloud_rejection_requires_coincident_sky_and_stellar_structure(workdir):
     assert rows[cloudy.name][2:4] == ["REJECT", "patchy_extinction"]
     assert "cloud_sky_zp_corr=-1.0000" in rows[cloudy.name][6]
     assert "primary=REVIEW/transparency" in rows[cloudy.name][6]
+    assert rows[moderate.name][2:4] == ["REJECT", "patchy_extinction"]
+    assert "cloud_zp_span_mag=0.1716" in rows[moderate.name][6]
     assert rows[human.name][2:4] == ["KEEP", "sorted_as_good"]
     assert all(rows[p.name][2:4] == ["REVIEW", "transparency"] for p in waiting)
 
@@ -401,9 +411,12 @@ def test_followup_uses_two_independent_primary_uploads_and_preserves_visual_deci
     add("late", "sixth", 80, "KEEP")
     add("othercam", "seventh", 0, "KEEP", camera="B")
     add("secondary", "secondary", 1, "REVIEW", "good")
+    add("old_followup", "legacy", 80, "KEEP", "bad")
+    add("legacy_mate", "legacy", 81, "KEEP")
     with (tmp_path / "moves_1.tsv").open("w") as stream:
         stream.write("time\tframe\tfrom\tto\tverdict\treason\n")
-        for name, reason in (("a", "transparency"), ("b", "sky_structure"), ("secondary", "nearby_bad_uploads")):
+        for name, reason in (("a", "transparency"), ("b", "sky_structure"),
+                             ("secondary", "nearby_bad_uploads"), ("old_followup", "reviewed_bad_mate")):
             stream.write(f"then\t{name}\told\t/quality/review/{reason}\tREVIEW\t{reason}\n")
     origins = primary_review_origins(tmp_path)
 
@@ -411,13 +424,17 @@ def test_followup_uses_two_independent_primary_uploads_and_preserves_visual_deci
         return {r[0]: r for r in contextual_verdicts(rows, decisions, origins, measurements)}
 
     result = judged()
-    assert result["mate"][2:4] == ("REVIEW", "reviewed_bad_mate")
+    assert result["mate"][2:4] == ("REJECT", "reviewed_bad_mate")
+    assert "review_evidence=a" in result["mate"][6]
+    assert "primary=KEEP/clear" in result["mate"][6]
+    decisions["mate"] = "good"
+    assert judged()["mate"][2:4] == ("KEEP", "sorted_as_good")
     assert result["target"][2:4] == ("REVIEW", "nearby_bad_uploads")
     assert "review_evidence=a,b" in result["target"][6]
     assert result["uniform"][2:4] == ("REVIEW", "nearby_bad_uploads")
     assert result["repeated"][2:4] == ("REVIEW", "nearby_bad_uploads")
     assert result["human"][3] == "sorted_as_good"
-    assert all(result[name][2] == "KEEP" for name in ("distant", "late", "othercam"))
+    assert all(result[name][2] == "KEEP" for name in ("distant", "late", "othercam", "legacy_mate"))
     add("mixed", "second", 12, "REVIEW", "good")
     origins.add("mixed")
     assert judged()["target"][2] == "KEEP"
@@ -453,9 +470,11 @@ def test_measured_clouds_preserve_followup_without_a_click():
         return {r[0]: r for r in contextual_verdicts(rows, labels, origins, measurements)}
 
     before = judge()
-    assert before["direct"][3] == "reviewed_bad_mate" and "review_evidence=cloud1" in before["direct"][6]
-    assert before["nearby"][3] == "nearby_bad_uploads" and "review_evidence=cloud1,cloud2" in before["nearby"][6]
-    assert before["refitted_mate"][3] == "reviewed_bad_mate"
+    assert before["direct"][2:4] == ("REJECT", "reviewed_bad_mate")
+    assert "review_evidence=cloud1" in before["direct"][6]
+    assert before["nearby"][2:4] == ("REVIEW", "nearby_bad_uploads")
+    assert "review_evidence=cloud1,cloud2" in before["nearby"][6]
+    assert before["refitted_mate"][2:4] == ("REJECT", "reviewed_bad_mate")
     labels["reviewed"] = "good"
     assert judge()["nearby"][2] == "KEEP"  # the second upload now has a human good review
     labels["cloud1"] = "good"

@@ -56,7 +56,8 @@
 #
 # Forced photometry can use the frames in good/ as soon as they are sorted by eye.
 # Fastplot checks review/ and rejected/ including their good/ and bad/ folders.
-# A bad primary review can send a mate or a nearby automatic KEEP to a second visual review.
+# A bad primary review or patchy extinction rejects an unlabelled KEEP from the same
+# upload. Two nearby bad uploads can send an automatic KEEP to a second visual review.
 #
 # DRY RUN BY DEFAULT: frames are measured (that is kept), but nothing is moved without
 # --execute. Run it as the owner of the work directory (sudo -u apache); a lock file keeps two
@@ -117,7 +118,7 @@ KEEP_MAX_SKY_RESIDUAL_PERCENT=2.2
 MIN_SKY_REFERENCE_NIGHTS=3
 # On a complete 6x4 grid, clouds can brighten the sky where they dim the stars.
 CLOUD_MIN_SKY_SPAN_PERCENT=3.0
-CLOUD_MIN_ZP_SPAN_MAG=0.20
+CLOUD_MIN_ZP_SPAN_MAG=0.12
 CLOUD_MAX_SKY_ZP_CORRELATION=-0.80
 CLOUD_MIN_RELATIVE_PATCH_MAG=0.10
 # Recognize repeatable sky structure in otherwise photometric, registered fields.

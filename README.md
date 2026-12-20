@@ -669,7 +669,7 @@ every Galactic latitude, including fields with a bright Milky Way background.
 A `transparency` case can become `patchy_extinction` when the stars fade
 in the same cells where the sky brightens. After removing smooth quadratic
 gradients, the 5th-to-95th percentile spans must reach 3% in sky brightness
-and 0.20 mag in stellar zero point, with correlation ≤−0.80 across all 24
+and 0.12 mag in stellar zero point, with correlation ≤−0.80 across all 24
 measured cells. Against that field's own cell baselines, the third-worst
 cell must also lose at least 0.10 mag more than the median cell. This keeps
 uniform dimming in a field with a fixed stellar pattern out of this rejection.
@@ -681,21 +681,28 @@ python3 review_archive_frames.py --workdir "$workdir" undo
 python3 review_archive_frames.py --workdir "$workdir" relabel "$frame" good
 ```
 
-Run the classifier with `--execute` again after the primary review. It applies
-the labels and sends an unlabelled automatic KEEP for another look when a
-primary-reviewed mate is bad, or when both nearest independent primary-reviewed
-uploads have only bad labels. Nearby evidence must share the target's camera
-and observing night, lie within 20 minutes and point within 30°. Each target
-gets its own visual decision. A measured `patchy_extinction` rejection also
-supplies direct evidence for a mate and can supply one of the two nearby
-uploads. An upload with primary visual decisions keeps its human assessment
-for the nearby check.
+Run the classifier with `--execute` again after the primary review. An
+unlabelled automatic KEEP goes directly to `rejected/reviewed_bad_mate/`
+when a mate from the same upload, camera and observing night received a
+bad primary review or a measured `patchy_extinction` rejection. The verdict
+records the mate in `review_evidence`. Explicit visual decisions take precedence
+over this rule.
+
+The `nearby_bad_uploads` queue still requires visual review. Both nearest
+independent uploads with evidence must be bad, share the target's camera and
+observing night, lie within 20 minutes and point within 30°. An upload with
+primary visual decisions counts as bad only if all those decisions are bad.
+An upload without primary reviews can qualify through measured `patchy_extinction`.
 
 ```sh
 python3 review_archive_frames.py --workdir "$workdir" review --pass followup
 ```
 
 Apply these final clicks as the archive owner with another classifier run.
+Complete reconciliation before exporting accepted frames from
+`good_wcs_fd_images/img_*/`. The classifier can still report a new verdict
+for a frame in the long-term archive, but reconciliation only moves files
+in the work directory.
 Use `review_archive_frames.py --workdir "$workdir" apply-labels --execute`
 for just the staged labels, or `archive_frame_quality.sh --workdir "$workdir"
 --geometry-only` to preview just the geometry cuts on visually good frames.

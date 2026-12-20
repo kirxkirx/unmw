@@ -233,17 +233,19 @@ def test_reconcile_reclassifies_without_promoting_unreviewed_former_rejects(work
     keep = put(review / UPLOAD / "wcs_fd_keep.fits")
     demote = put(archive / "wcs_fd_demote.fits")
     former_reject = put(reject / "clouds" / "wcs_fd_previously_rejected.fits")
+    mate = put(review / "reviewed_bad_mate" / "wcs_fd_mate.fits")
     followup = put(review / UPLOAD / "wcs_fd_followup.fits")
     unmeasured = put(archive / "wcs_fd_unmeasured.fits")
     human_good = put(review / "transparency" / "good" / "wcs_fd_human_good.fits")
     human_bad = put(reject / "clouds" / "bad" / "wcs_fd_human_bad.fits")
     old_bad = put(reject / "sorted_as_bad" / "wcs_fd_old_human_bad.fits")
-    for frame in (keep, demote, former_reject, followup, human_good, human_bad, old_bad):
+    for frame in (keep, demote, former_reject, mate, followup, human_good, human_bad, old_bad):
         measure(workdir, frame)
     evidence = "review_evidence=wcs_fd_reference.fits"
     classifications = verdicts(tmp_path / "quality.tsv", [
         (keep, "KEEP", "clear", ""), (demote, "REJECT", "clouds", ""),
-        (former_reject, "KEEP", "clear", ""), (followup, "REVIEW", "reviewed_bad_mate", evidence),
+        (former_reject, "KEEP", "clear", ""), (mate, "REJECT", "reviewed_bad_mate", evidence),
+        (followup, "REVIEW", "nearby_bad_uploads", ""),
         (human_good, "KEEP", "sorted_as_good", ""), (human_bad, "KEEP", "clear", ""),
         (old_bad, "KEEP", "clear", ""),
     ])
@@ -254,7 +256,7 @@ def test_reconcile_reclassifies_without_promoting_unreviewed_former_rejects(work
     assert plans[former_reject.name]["verdict"] == "KEEP"
     assert plans[human_good.name]["to"] == str(archive)
     assert plans[human_bad.name]["status"] == "retained"
-    assert all(path.is_file() for path in (keep, demote, former_reject, followup, unmeasured, human_good, human_bad))
+    assert all(path.is_file() for path in (keep, demote, former_reject, mate, followup, unmeasured, human_good, human_bad))
 
     executed = tmp_path / "execute.tsv"
     command(workdir, "reconcile", "--verdicts", classifications, "--plan", executed, "--execute")
@@ -262,9 +264,10 @@ def test_reconcile_reclassifies_without_promoting_unreviewed_former_rejects(work
     assert (reject / "clouds" / demote.name).is_file() and not demote.exists()
     assert (review / "reassess_reject" / former_reject.name).is_file() and not former_reject.exists()
     assert (review / UPLOAD / unmeasured.name).is_file() and not unmeasured.exists()
-    assert (review / "reviewed_bad_mate" / followup.name).is_file() and not followup.exists()
+    assert (reject / "reviewed_bad_mate" / mate.name).is_file() and not mate.exists()
+    assert (review / "nearby_bad_uploads" / followup.name).is_file() and not followup.exists()
     assert human_good.is_file() and human_bad.is_file() and old_bad.is_file()
-    moved = plan_rows(executed)[followup.name]
+    moved = plan_rows(executed)[mate.name]
     assert (moved["status"], moved["reason"], moved["details"]) == ("moved", "reviewed_bad_mate", evidence)
 
     retried = tmp_path / "retry.tsv"

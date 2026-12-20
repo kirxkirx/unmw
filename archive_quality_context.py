@@ -1,4 +1,4 @@
-"""Apply human decisions and add independent review evidence to primary archive verdicts."""
+"""Apply visual decisions, same-upload rejections and nearby review flags to archive verdicts."""
 
 import argparse
 from bisect import bisect_left, bisect_right
@@ -101,7 +101,7 @@ def contextual_verdicts(rows, labels, origins, measurements):
             bad_mates[key].append(name)
             cloudy_uploads[key].append((point, name, "bad"))
     neighborhoods = defaultdict(list)
-    # Additional clouds can prompt follow-up without a click. Keep the human
+    # Measured clouds also supply nearby evidence without a click. Keep the human
     # assessment and its original pointing for uploads with primary reviews.
     for (camera, night, upload), members in (cloudy_uploads | reviewed_uploads).items():
         point, name, _ = min(members)
@@ -132,7 +132,7 @@ def contextual_verdicts(rows, labels, origins, measurements):
             group = camera, point.night
             evidence = bad_mates.get((*group, upload), [])
             if evidence:
-                verdict, reason = "REVIEW", "reviewed_bad_mate"
+                verdict, reason = "REJECT", "reviewed_bad_mate"
             else:
                 dates = times.get(group, [])
                 window = 20 / 1440
