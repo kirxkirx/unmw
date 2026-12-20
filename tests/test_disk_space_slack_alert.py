@@ -1,8 +1,10 @@
 """Low disk space alerts of combine_reports.sh: VaST's disk space WARNING (the
 line the summary page shows) posted to SLACK_WEBHOOK_URL_TEAM at most once per
 hour, and 'Processing stopped - disk full' (upload.py3 refuses uploads) and
-'Disk space issue resolved - processing can restart', each reported once per
-change, on the summary page as a row that describes no field and on Slack.
+'Disk space issue resolved' (the disk check finds no problem: the free space
+is back at or above the soft limit, not merely above the hard limit, and btrfs
+has no warning), each reported once per episode, on the summary page as a row
+that describes no field and on Slack.
 
 Nothing here can reach Slack or any other host: combine_reports.sh runs with a
 fake curl first in PATH (it records its arguments and answers "ok"), and
@@ -27,7 +29,34 @@ WARNING = 'WARNING: server tau is low on disk space, only 79.3 GB free at .'
 # upload.py3 refuses uploads below this many KB free: far more than any disk has
 NO_DISK_IS_THIS_LARGE_KB = '999999999999999'
 STOPPED_PREFIX = ':rotating_light: *Processing stopped - disk full*: ERROR: server '
-REFUSED = ' - new uploads are refused until disk space is freed'
+REFUSED = ' - new uploads are refused'
+REFUSED_SLACK = REFUSED + '. Free disk space: this is resolved only when the low disk space warning is gone too.'
+REFUSED_ROW = REFUSED + '; resolved only when the low disk space warning is gone too'
+
+# The btrfs part of the disk check, as the copied upload.py3 sees it: the real
+# nmw_fs_check.py, whose btrfs_space_status answers FAKE_BTRFS_STATUS (OK,
+# WARNING or ERROR) with the real message texts. Without FAKE_BTRFS_STATUS the
+# real check runs against an empty sysfs directory (UNMW_BTRFS_SYSFS_ROOT), so
+# it is skipped whatever filesystem the test host has.
+FAKE_BTRFS = '''
+
+_real_btrfs_space_status = btrfs_space_status
+
+
+def btrfs_space_status(directory, sysfs_root=None, mountinfo_path=DEFAULT_MOUNTINFO, hostname=None):
+    fake = os.environ.get('FAKE_BTRFS_STATUS')
+    if not fake:
+        return _real_btrfs_space_status(directory, sysfs_root, mountinfo_path, hostname)
+    hostname = hostname or socket.gethostname()
+    if fake == 'WARNING':
+        return 'WARNING', ('WARNING: server {} is low on disk space at {}: btrfs has only 0.001 GB unallocated,'
+                           ' metadata cannot grow beyond its 7.755 GB headroom - run balance'.format(hostname, directory))
+    if fake == 'ERROR':
+        return 'ERROR', ('ERROR: server {} is out of disk space at {}: btrfs metadata is exhausted'
+                         ' (0.001 GB unallocated, 0.500 GB metadata headroom) although df reports free space'
+                         .format(hostname, directory))
+    return 'OK', 'server {} btrfs at {}: 11.001 GB unallocated, 11.166 GB metadata headroom'.format(hostname, directory)
+'''
 
 
 def report(disk_warning=True):
@@ -45,6 +74,10 @@ def make_sandbox(tmp_path, html, with_upload_cgi=False):
     if with_upload_cgi:
         for name in ('upload.py3', 'nmw_fs_check.py'):
             shutil.copyfile(str(REPO / name), str(unmw / name))
+        with open(str(unmw / 'nmw_fs_check.py'), 'a') as fs_check:
+            fs_check.write(FAKE_BTRFS)
+        (tmp_path / 'no_sysfs').mkdir()
+        env['UNMW_BTRFS_SYSFS_ROOT'] = str(tmp_path / 'no_sysfs')
         (unmw / 'uploads').symlink_to(data, target_is_directory=True)
     count = [0]
 
@@ -162,8 +195,8 @@ FULL = {'WARN_ON_LOW_DISK_SPACE_HARDLIMIT_KB': NO_DISK_IS_THIS_LARGE_KB}
 ENOUGH = {'WARN_ON_LOW_DISK_SPACE_HARDLIMIT_KB': '1', 'WARN_ON_LOW_DISK_SPACE_SOFTLIMIT_KB': '1'}
 # uploads are accepted, but the disk is below the soft limit
 STILL_LOW = {'WARN_ON_LOW_DISK_SPACE_HARDLIMIT_KB': '1', 'WARN_ON_LOW_DISK_SPACE_SOFTLIMIT_KB': NO_DISK_IS_THIS_LARGE_KB}
-RESOLVED_PREFIX = ':white_check_mark: *Disk space issue resolved - processing can restart*: '
-ACCEPTED = ' - new uploads are accepted again'
+RESOLVED_PREFIX = ':white_check_mark: *Disk space issue resolved*: '
+ACCEPTED = ' - new uploads are accepted'
 
 
 def cells(row):
@@ -202,7 +235,7 @@ def test_disk_full_is_reported_once_then_resolved_once(full_box, existing_page):
     assert row_cells[4] == "<span class='status-error'>DISK FULL</span>"
     assert 'results_' not in row  # sort_workdir_images.sh reads only the rows of runs
     comment = row_cells[-1]
-    assert comment.startswith('Processing stopped - disk full: ERROR: server ') and comment.endswith(REFUSED)
+    assert comment.startswith('Processing stopped - disk full: ERROR: server ') and comment.endswith(REFUSED_ROW)
     assert ' is out of disk space, only ' in comment and ' GB free at {}'.format(box.data.resolve()) in comment
     # the field processed in the same run still gets its row, after the DISK FULL one
     lines = summary.read_text().splitlines()
@@ -214,7 +247,7 @@ def test_disk_full_is_reported_once_then_resolved_once(full_box, existing_page):
     assert len(posts) == 1
     text = slack_text(posts[0])
     assert text.startswith(STOPPED_PREFIX)
-    assert text.endswith(REFUSED + '.\nProcessing log: http://unused.test/uploads/' + summary.name)
+    assert text.endswith(REFUSED_SLACK + '\nProcessing log: http://unused.test/uploads/' + summary.name)
     assert 'Disk full Slack alert: sent' in output
     # still full: never again, however long ago it was reported
     box.run(**FULL)
@@ -232,7 +265,7 @@ def test_disk_full_is_reported_once_then_resolved_once(full_box, existing_page):
     assert row_cells[0] == row_cells[2] == '&mdash;'
     assert row_cells[4] == "<span class='status-ok'>RESOLVED</span>"
     comment = row_cells[-1]
-    assert comment.startswith('Disk space issue resolved - processing can restart: INFO: server ')
+    assert comment.startswith('Disk space issue resolved: INFO: server ')
     assert ' has sufficient free disk space available: ' in comment and comment.endswith(ACCEPTED)
     posts = box.posts('issue resolved')
     assert len(posts) == 1
@@ -249,14 +282,191 @@ def test_disk_full_is_reported_once_then_resolved_once(full_box, existing_page):
     assert len(box.resolved_rows()) == 1 and len(box.posts('issue resolved')) == 1
 
 
-def test_resolved_while_the_disk_is_still_low_says_so(full_box):
-    full_box.run(**FULL)
-    full_box.run(**STILL_LOW)
-    (summary, row), = full_box.resolved_rows()
+def state_files(box):
+    return [box.data / name for name in ('disk_full_summary_row.state', 'disk_full_slack_alert.state')]
+
+
+def test_uploads_accepted_while_the_disk_is_still_low_is_not_resolved(full_box):
+    # 2026-12-20 on tau: refused at 4.9 GB free, accepted again 3 minutes later
+    # at 5.4 GB, which was reported as resolved
+    box = full_box
+    box.run(**FULL)
+    for _ in range(3):
+        box.run(**STILL_LOW)
+    assert box.resolved_rows() == [] and box.posts('issue resolved') == []
+    assert len(box.disk_full_rows()) == 1 and len(box.posts('Processing stopped')) == 1
+    for state in state_files(box):
+        assert state.read_text().split()[0] == 'reopened'
+    # still low, and full again within the hour: the same episode, nothing new
+    box.run(**FULL)
+    box.run(**STILL_LOW)
+    assert len(box.disk_full_rows()) == 1 and len(box.posts('Processing stopped')) == 1
+    assert box.resolved_rows() == [] and box.posts('issue resolved') == []
+    # no problem left: resolved, once, and it says how much is free
+    output = box.run(**ENOUGH)
+    (summary, row), = box.resolved_rows()
     comment = cells(row)[-1]
-    assert comment.startswith('Disk space issue resolved - processing can restart: WARNING: server ')
-    assert ' is low on disk space, only ' in comment and comment.endswith(ACCEPTED)
-    assert slack_text(full_box.posts('issue resolved')[0]).startswith(RESOLVED_PREFIX + 'WARNING: server ')
+    assert comment.startswith('Disk space issue resolved: INFO: server ')
+    assert ' has sufficient free disk space available: ' in comment and comment.endswith(ACCEPTED)
+    posts = box.posts('issue resolved')
+    assert len(posts) == 1 and slack_text(posts[0]).startswith(RESOLVED_PREFIX + 'INFO: server ')
+    assert 'Disk space resolved Slack alert: sent' in output
+    box.run(**STILL_LOW)
+    box.run(**ENOUGH)
+    assert len(box.resolved_rows()) == 1 and len(box.posts('issue resolved')) == 1
+
+
+def test_disk_full_again_after_an_hour_of_uploads_is_news(full_box):
+    box = full_box
+    box.run(**FULL)
+    box.run(**STILL_LOW)
+    # uploads have been accepted for an hour, still below the soft limit
+    for state in state_files(box):
+        state.write_text('reopened {}\n'.format(int(time.time()) - 3601))
+    box.run(**FULL)
+    assert len(box.disk_full_rows()) == 2 and len(box.posts('Processing stopped')) == 2
+    assert box.resolved_rows() == [] and box.posts('issue resolved') == []
+    # a reopened time in the future (the clock was wrong) counts as long ago
+    box.run(**STILL_LOW)
+    for state in state_files(box):
+        state.write_text('reopened {}\n'.format(int(time.time()) + 86400))
+    box.run(**FULL)
+    assert len(box.disk_full_rows()) == 3 and len(box.posts('Processing stopped')) == 3
+
+
+def test_failed_resolved_post_after_reopened_is_tried_again(full_box):
+    box = full_box
+    box.run(**FULL)
+    box.run(**STILL_LOW)
+    box.fail_flag.touch()
+    output = box.run(**ENOUGH)
+    assert 'Disk space resolved Slack alert: NOT delivered (curl exit code 7' in output
+    assert (box.data / 'disk_full_slack_alert.state').read_text().split()[0] == 'reopened'
+    # the summary page row was written and is not repeated
+    assert len(box.resolved_rows()) == 1
+    box.fail_flag.unlink()
+    output = box.run(**ENOUGH)
+    assert 'Disk space resolved Slack alert: sent' in output
+    assert len(box.posts('issue resolved')) == 2 and len(box.resolved_rows()) == 1
+
+
+def test_reopened_is_not_recorded_without_a_reported_disk_full(full_box):
+    full_box.run(**STILL_LOW)
+    assert not list(full_box.data.glob('disk_full_*.state'))
+
+
+def test_reopened_keeps_its_first_time_and_full_within_the_hour_is_recorded(full_box):
+    box = full_box
+    box.run(**FULL)
+    since = int(time.time()) - 3000
+    for state in state_files(box):
+        state.write_text('reopened {}\n'.format(since))
+    box.run(**STILL_LOW)
+    for state in state_files(box):
+        assert state.read_text() == 'reopened {}\n'.format(since)
+    # full again 50 minutes after uploads were accepted again: recorded, not reported
+    box.run(**FULL)
+    for state in state_files(box):
+        assert state.read_text().split()[0] == 'full'
+    assert len(box.disk_full_rows()) == 1 and len(box.posts('Processing stopped')) == 1
+    # the next reopening starts a new hour
+    box.run(**STILL_LOW)
+    for state in state_files(box):
+        assert state.read_text().split()[0] == 'reopened' and int(state.read_text().split()[1]) >= time.time() - 60
+
+
+@pytest.mark.parametrize('bad_time', ['', '08', 'abc', '1797754860x', '1234567890123'])
+def test_a_malformed_reopened_time_counts_as_long_ago(full_box, bad_time):
+    box = full_box
+    box.run(**FULL)
+    for state in state_files(box):
+        state.write_text('reopened {}\n'.format(bad_time))
+    output = box.run(**FULL)
+    assert 'syntax error' not in output
+    assert len(box.disk_full_rows()) == 2 and len(box.posts('Processing stopped')) == 2
+
+
+def test_failed_repeat_disk_full_post_keeps_reopened_and_is_tried_again(full_box):
+    box = full_box
+    box.run(**FULL)
+    since = int(time.time()) - 3601
+    for state in state_files(box):
+        state.write_text('reopened {}\n'.format(since))
+    box.fail_flag.touch()
+    box.run(**FULL)
+    assert (box.data / 'disk_full_slack_alert.state').read_text() == 'reopened {}\n'.format(since)
+    assert len(box.disk_full_rows()) == 2
+    box.fail_flag.unlink()
+    output = box.run(**FULL)
+    assert 'Disk full Slack alert: sent' in output
+    assert len(box.posts('Processing stopped')) == 3 and len(box.disk_full_rows()) == 2
+
+
+def test_a_state_that_cannot_be_written_keeps_the_previous_one(full_box):
+    # on a full disk the state may not be writable; the reported DISK FULL must
+    # survive, or the real RESOLVED is lost
+    box = full_box
+    box.run(**FULL)
+    for state in state_files(box):
+        Path(str(state) + '.new').mkdir()
+    output = box.run(**STILL_LOW)
+    assert 'Low disk space alerts: cannot record' in output
+    for state in state_files(box):
+        assert state.read_text().split()[0] == 'full'
+        Path(str(state) + '.new').rmdir()
+    box.run(**ENOUGH)
+    assert len(box.resolved_rows()) == 1 and len(box.posts('issue resolved')) == 1
+    assert not list(box.data.glob('*.state.new'))
+
+
+def test_a_directory_in_place_of_the_state_file_is_not_written_into(full_box):
+    box = full_box
+    for state in state_files(box):
+        state.mkdir()
+    output = box.run(**FULL)
+    assert 'Low disk space alerts: cannot record' in output
+    for state in state_files(box):
+        assert state.is_dir() and list(state.iterdir()) == []
+    assert box.disk_full_rows() == [] and box.posts('Processing stopped') == []
+
+
+def test_a_report_that_cannot_be_recorded_is_not_made(full_box):
+    box = full_box
+    for state in state_files(box):
+        Path(str(state) + '.new').mkdir()
+    output = box.run(**FULL)
+    assert 'Low disk space alerts: not reported now' in output
+    assert box.disk_full_rows() == [] and box.posts('Processing stopped') == []
+
+
+def test_btrfs_error_with_plenty_of_free_space_is_disk_full(full_box):
+    box = full_box
+    box.run(FAKE_BTRFS_STATUS='ERROR', **ENOUGH)
+    (summary, row), = box.disk_full_rows()
+    assert 'btrfs metadata is exhausted' in cells(row)[-1]
+    assert len(box.posts('Processing stopped')) == 1
+
+
+def test_btrfs_warning_alone_keeps_the_episode_open(full_box):
+    # 1 TB freed, but btrfs metadata still cannot grow: not resolved until the balance
+    box = full_box
+    box.run(**FULL)
+    box.run(FAKE_BTRFS_STATUS='WARNING', **ENOUGH)
+    assert box.resolved_rows() == [] and box.posts('issue resolved') == []
+    for state in state_files(box):
+        assert state.read_text().split()[0] == 'reopened'
+    box.run(FAKE_BTRFS_STATUS='OK', **ENOUGH)
+    assert len(box.resolved_rows()) == 1 and len(box.posts('issue resolved')) == 1
+
+
+def test_a_long_flapping_episode_is_reported_once(full_box):
+    # the free space wobbling around the hard limit every few minutes: one DISK FULL, no RESOLVED
+    box = full_box
+    for _ in range(5):
+        box.run(**FULL)
+        box.run(**STILL_LOW)
+    assert len(box.disk_full_rows()) == 1 and len(box.posts('Processing stopped')) == 1
+    assert box.resolved_rows() == [] and box.posts('issue resolved') == []
 
 
 def test_no_disk_full_alert_while_uploads_are_accepted(full_box):

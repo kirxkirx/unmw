@@ -808,19 +808,30 @@ its lists.
   started if there is none yet), and a Slack message like
   `:rotating_light: *Processing stopped - disk full*: ERROR: server tau is out
   of disk space, only 0.0 GB free at /data_ssd/NMW-TexasTech/workdir - new
-  uploads are refused until disk space is freed.`; when they are accepted
-  again, a RESOLVED row and a message like `:white_check_mark: *Disk space issue
-  resolved - processing can restart*: INFO: server tau has sufficient free disk
-  space available: 148.8 GB at /data_ssd/NMW-TexasTech/workdir - new uploads
-  are accepted again.` (WARNING instead of INFO while the disk is still below
-  the soft limit). The Slack messages link the summary page. Each is reported
-  once: the summary page and Slack each remember what they were told last, in
+  uploads are refused. Free disk space: this is resolved only when the low disk
+  space warning is gone too.`; when the check finds no problem at all again
+  (free space at or above the soft limit, no btrfs warning or error), a
+  RESOLVED row and a message like `:white_check_mark: *Disk space issue
+  resolved*: INFO: server tau has sufficient free disk space available: 148.8
+  GB at /data_ssd/NMW-TexasTech/workdir - new uploads are accepted.` Uploads
+  are accepted again as soon as the free space is at or above the hard limit
+  (and btrfs has no error), but that is not reported: a disk just above the
+  hard limit is full again within minutes (a night of uploads takes about 200
+  GB; on 2026-12-20 the disk went from 4.9 to 5.4 GB free in 3 minutes and
+  that used to be announced as resolved). It is only recorded, as reopened,
+  and the processing logs of the fields carry the low disk space warning
+  again. A disk that is full again after the check had said accepted for an
+  hour or more gets a new DISK FULL; within the hour it is the same episode,
+  the free space wobbling around the hard limit. The Slack messages link the
+  summary page. The summary page and Slack each keep, in
   `DATA_PROCESSING_ROOT/disk_full_summary_row.state` and
-  `disk_full_slack_alert.state`, so DISK FULL is not repeated while it was the
-  last report, and RESOLVED only follows a reported DISK FULL. A report is
-  recorded before it is made, so nothing is reported when even that small file
-  cannot be written; a report that fails (Slack unreachable, summary page not
-  writable) is taken back and tried again in the next run.
+  `disk_full_slack_alert.state`, whether a disk full episode is open (full or
+  reopened, with the time) or resolved; RESOLVED is reported once per episode.
+  The state files are replaced through a temporary file, so a write that fails
+  on a full disk keeps the previous state. A report is recorded before it is
+  made, so nothing is reported when even that small file cannot be written; a
+  report that fails (Slack unreachable, summary page not writable) is taken
+  back and tried again in a later run while the condition lasts.
 - **Bright candidate** (`autoprocess.sh`): an e-mail to
   `CURL_USERNAME_URL_TO_EMAIL_KIRX` for a new candidate brighter than magnitude
   9.5 that is not found in the catalogs.

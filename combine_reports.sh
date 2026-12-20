@@ -186,20 +186,43 @@ function is_high_priority_field {
 #    ('upload.py3 --check-disk-space': the same check, limits and message)
 #    whether it would refuse an upload now, and report_disk_full reports the
 #    changes on the summary page (a row that describes no field) and on Slack:
-#    DISK FULL when uploads start being refused, and RESOLVED (disk space issue
-#    resolved - processing can restart) when they are accepted again. The
-#    summary page and Slack each remember what they were told last: DISK FULL
-#    is not repeated while it was the last report, and RESOLVED only follows a
-#    reported DISK FULL, once.
+#    DISK FULL when uploads start being refused, and RESOLVED only when the
+#    check finds no problem at all (exit status 0: the free space at or above
+#    the soft limit and no btrfs warning or error). Uploads are accepted again
+#    as soon as the free space is at or above the hard limit (and btrfs has no
+#    error), but a disk just above the hard limit is full again within minutes
+#    (a night of uploads takes about 200 GB; on 2026-12-20 the disk went from
+#    4.9 to 5.4 GB free in 3 minutes and that used to be announced as
+#    resolved), so that is only recorded, silently, as 'reopened'. A disk that
+#    is full again after the check had said 'accepted' for an hour or more gets
+#    a new DISK FULL; within the hour it is the same episode, the free space
+#    wobbling around the hard limit. The summary page and Slack each keep, in
+#    their own state file, whether a disk full episode is open: 'full' or
+#    'reopened' (with the time it was recorded), or 'resolved'. RESOLVED is
+#    reported once per episode.
 # The state files below, in DATA_PROCESSING_ROOT, keep the time of the last
-# warning post and what the summary page and Slack were told last about a full
-# disk. A report is recorded before it is made and not made when it cannot be
-# recorded, so a full disk cannot turn it into a report every run; a report
-# that fails is taken back, so the next run tries again.
+# warning post and the disk full state of each channel. They are replaced
+# through a temporary file, so a write that fails on a full disk leaves the
+# previous state in place. A report is recorded before it is made and not
+# made when it cannot be recorded, so a full disk cannot turn it into a report
+# every run; a report that fails is taken back, so the next run tries again
+# if the condition is still there.
 DISK_SPACE_SLACK_ALERT_STATE_FILE="disk_space_slack_alert.state"
 DISK_FULL_SLACK_ALERT_STATE_FILE="disk_full_slack_alert.state"
 DISK_FULL_SUMMARY_ROW_STATE_FILE="disk_full_summary_row.state"
 DISK_SPACE_SLACK_ALERT_TRIED=""
+
+function valid_unix_time {
+ # Prints $1 if it is a unix time (1 to 12 decimal digits, no leading zero),
+ # nothing otherwise: a malformed time counts as none
+ case "$1" in
+  ""|0*|*[!0-9]*|?????????????*)
+   ;;
+  *)
+   printf '%s' "$1"
+   ;;
+ esac
+}
 
 function hourly_slot_is_due {
  # Succeeds if the unix time in the state file $1 is an hour or more ago, or if
@@ -207,11 +230,26 @@ function hourly_slot_is_due {
  local now
  local last
  now=$(date +%s)
- last=$(head -n1 "$1" 2>/dev/null | tr -cd '0-9' | cut -c1-12)
+ last=$(valid_unix_time "$(head -n1 "$1" 2>/dev/null | awk '{print $1}')")
  if [ -n "$last" ] && [ "$last" -le "$now" ] && [ $((now - last)) -lt 3600 ];then
   return 1
  fi
  return 0
+}
+
+function write_state_line {
+ # Replace the state file $1 with the line $2, through a temporary file next
+ # to it: a write that fails (on a full disk) leaves the previous state in
+ # place. Fails, and says so in the cron log, if the state was not replaced.
+ local state_file="$1"
+ local new_file="$1.new"
+ # A directory in place of the state file would swallow the new file
+ if [ ! -d "$state_file" ] && printf '%s\n' "$2" 2>/dev/null > "$new_file" && mv -f "$new_file" "$state_file" 2>/dev/null ;then
+  return 0
+ fi
+ rm -f "$new_file" 2>/dev/null
+ echo "Low disk space alerts: cannot record '$2' in $state_file"
+ return 1
 }
 
 function plain_text {
@@ -229,15 +267,15 @@ function record_then_report {
  local previous
  shift 2
  previous=$(head -n1 "$state_file" 2>/dev/null)
- if ! printf '%s\n' "$new_state" > "$state_file" ;then
-  echo "Low disk space alerts: cannot record '$new_state' in $state_file - not reported now"
+ if ! write_state_line "$state_file" "$new_state" ;then
+  echo "Low disk space alerts: not reported now"
   return 0
  fi
  if "$@" ;then
   return 0
  fi
  if [ -n "$previous" ];then
-  printf '%s\n' "$previous" > "$state_file"
+  write_state_line "$state_file" "$previous"
  else
   rm -f "$state_file"
  fi
@@ -278,17 +316,63 @@ Processing log: $URL_OF_DATA_PROCESSING_ROOT/$OUTPUT_PROCESSING_SUMMARY_HTML_NAM
  fi
 }
 
-function disk_full_report_is_due {
- # Succeeds if $2 (full or resolved) is news for the summary page or Slack,
- # whose last report the state file $1 keeps: full unless it was the last
- # report, resolved only right after a full
+function disk_full_next_step {
+ # What the summary page or Slack, whose disk full state the state file $1
+ # keeps (full, reopened or resolved, and the unix time it was recorded),
+ # needs now ($3, unix time) that the disk check says $2: full (uploads
+ # refused), reopened (accepted, but the free space is below the soft limit or
+ # btrfs warns) or resolved (no problem). Prints 'report' (a change to report:
+ # full or resolved), 'record' (only remember the new state: reopened, or full
+ # again within the hour) or nothing.
+ local line
  local last
- last=$(head -n1 "$1" 2>/dev/null | awk '{print $1}')
- if [ "$2" = "full" ];then
-  [ "$last" != "full" ]
- else
-  [ "$last" = "full" ]
- fi
+ local since
+ local now="$3"
+ line=$(head -n1 "$1" 2>/dev/null)
+ last=$(printf '%s\n' "$line" | awk '{print $1}')
+ since=$(valid_unix_time "$(printf '%s\n' "$line" | awk '{print $2}')")
+ case "$2:$last" in
+  full:full|reopened:reopened|reopened:resolved|reopened:|resolved:resolved|resolved:)
+   ;;
+  full:reopened)
+   # Full again after uploads were accepted for an hour or more: news. A time
+   # in the future (the clock was wrong) or none counts as long ago.
+   if [ -z "$since" ] || [ "$since" -gt "$now" ] || [ $((now - since)) -ge 3600 ];then
+    echo "report"
+   else
+    echo "record"
+   fi
+   ;;
+  full:*)
+   echo "report"
+   ;;
+  reopened:full)
+   echo "record"
+   ;;
+  resolved:full|resolved:reopened)
+   echo "report"
+   ;;
+ esac
+}
+
+function disk_full_report_or_record {
+ # $1 - state file (see disk_full_next_step), $2 - the new state: full,
+ # reopened or resolved, $3 - now (unix time); the rest: the report to make.
+ # A state that cannot be recorded leaves the previous one in place, so the
+ # next run decides again.
+ local state_file="$1"
+ local new_state="$2"
+ local now="$3"
+ shift 3
+ case "$(disk_full_next_step "$state_file" "$new_state" "$now")" in
+  report)
+   record_then_report "$state_file" "$new_state $now" "$@"
+   ;;
+  record)
+   write_state_line "$state_file" "$new_state $now"
+   ;;
+ esac
+ return 0
 }
 
 function add_summary_row_not_about_a_field {
@@ -322,18 +406,24 @@ function report_disk_full {
  local comment
  local slack_text
  local slack_name
+ local now
  # Without the upload CGI and its uploads directory there is nothing to refuse
  if [ ! -f "$SCRIPTDIR/upload.py3" ] || [ ! -d "$SCRIPTDIR/uploads" ];then
   return 0
  fi
  check_output=$(cd "$SCRIPTDIR" && python3 -B upload.py3 --check-disk-space "$(readlink -f uploads)" 2>/dev/null)
  check_exit_code=$?
+ now=$(date +%s)
  message="${check_output%%$'\n'*}"
  case "$check_exit_code:$message" in
   "2:ERROR: "*"out of disk space"*)
    new_state="full"
    ;;
-  "0:"?*|"1:WARNING: "*)
+  "1:WARNING: "*)
+   # Uploads are accepted, but the disk is still low: not resolved
+   new_state="reopened"
+   ;;
+  "0:"?*)
    new_state="resolved"
    ;;
   *)
@@ -352,30 +442,21 @@ function report_disk_full {
  if [ "$new_state" = "full" ];then
   message=$(plain_text "$message")
   status_cell="<span class='status-error'>DISK FULL</span>"
-  comment="Processing stopped - disk full: $message - new uploads are refused until disk space is freed"
-  slack_text=":rotating_light: *Processing stopped - disk full*: $message - new uploads are refused until disk space is freed."
+  comment="Processing stopped - disk full: $message - new uploads are refused; resolved only when the low disk space warning is gone too"
+  slack_text=":rotating_light: *Processing stopped - disk full*: $message - new uploads are refused. Free disk space: this is resolved only when the low disk space warning is gone too."
   slack_name="Disk full"
- else
-  # The check prints no level word when there is enough space, and WARNING
-  # when the disk is still low
-  case "$message" in
-   "WARNING: "*)
-    ;;
-   *)
-    message="INFO: $message"
-    ;;
-  esac
-  message=$(plain_text "$message")
+ elif [ "$new_state" = "resolved" ];then
+  # The check prints no level word when there is enough space
+  message=$(plain_text "INFO: $message")
   status_cell="<span class='status-ok'>RESOLVED</span>"
-  comment="Disk space issue resolved - processing can restart: $message - new uploads are accepted again"
-  slack_text=":white_check_mark: *Disk space issue resolved - processing can restart*: $message - new uploads are accepted again."
+  comment="Disk space issue resolved: $message - new uploads are accepted"
+  slack_text=":white_check_mark: *Disk space issue resolved*: $message - new uploads are accepted."
   slack_name="Disk space resolved"
  fi
- if disk_full_report_is_due "$DISK_FULL_SUMMARY_ROW_STATE_FILE" "$new_state" ;then
-  record_then_report "$DISK_FULL_SUMMARY_ROW_STATE_FILE" "$new_state $(date +%s)" add_summary_row_not_about_a_field "$status_cell" "$comment"
- fi
- if [ -n "$SLACK_WEBHOOK_URL_TEAM" ] && disk_full_report_is_due "$DISK_FULL_SLACK_ALERT_STATE_FILE" "$new_state" ;then
-  record_then_report "$DISK_FULL_SLACK_ALERT_STATE_FILE" "$new_state $(date +%s)" post_to_slack "$slack_text
+ # Reopened is only ever recorded, never reported: no row and no message
+ disk_full_report_or_record "$DISK_FULL_SUMMARY_ROW_STATE_FILE" "$new_state" "$now" add_summary_row_not_about_a_field "$status_cell" "$comment"
+ if [ -n "$SLACK_WEBHOOK_URL_TEAM" ];then
+  disk_full_report_or_record "$DISK_FULL_SLACK_ALERT_STATE_FILE" "$new_state" "$now" post_to_slack "$slack_text
 Processing log: $URL_OF_DATA_PROCESSING_ROOT/$OUTPUT_PROCESSING_SUMMARY_HTML_NAME" "$slack_name"
  fi
 }

@@ -152,8 +152,10 @@ export REFERENCE_IMAGES=/dataX/kirx/NMW_reference_images_2012
 # Default hard limit is 5 GB = 5 * 1024 * 1024 KB
 # When uploads start being refused, combine_reports.sh adds a DISK FULL row to
 # the summary page and posts "Processing stopped - disk full" to
-# SLACK_WEBHOOK_URL_TEAM, once; when they are accepted again, a RESOLVED row
-# and "Disk space issue resolved - processing can restart", once
+# SLACK_WEBHOOK_URL_TEAM, once per episode; when the free space is back at or
+# above the soft limit (and btrfs has no warning), a RESOLVED row and "Disk
+# space issue resolved", once. Uploads accepted again just above the hard limit
+# are not reported as resolved.
 #export WARN_ON_LOW_DISK_SPACE_HARDLIMIT_KB=5242880
 # On btrfs the checks additionally read the kernel's block group accounting
 # (/sys/fs/btrfs, no root needed): when the device is fully allocated and the
