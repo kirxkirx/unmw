@@ -52,7 +52,7 @@ Options +ExecCGI
 </FilesMatch>
 
 # These files carry deployment settings, private notes, or repository data.
-<FilesMatch "^(local_config\.sh.*|HANDOFF\.md|\.git.*|\.env.*)$">
+<FilesMatch "^(local_config\.sh.*|HANDOFF\.md|NMW_archive_plan\.txt|archive_images\.conf.*|review_images|\.git.*|\.env.*)$">
     Require all denied
 </FilesMatch>
 

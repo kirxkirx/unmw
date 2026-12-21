@@ -5,7 +5,7 @@ import argparse
 from collections import Counter
 from contextlib import ExitStack
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import subprocess
@@ -14,7 +14,7 @@ import sys
 from archive_move_file import move_file
 from review_archive_frames import (
     AWAITING_MEASUREMENT, ArchiveError, FRAME_GLOB, Geometry, MISSING_GEOMETRY, archive_lock,
-    filename_component, is_frame, is_frame_name, measurement_result, measurement_rows,
+    PAIR_CAMERAS, SESSION, filename_component, finish_files, is_frame, is_frame_name, measurement_result, measurement_rows,
     move_frame, read_labels, record_label, timestamp,
 )
 
@@ -66,6 +66,8 @@ def archive_frames(archive, quality):
     for directory in sorted(archive.glob("img_*")):
         if is_upload(directory.name) and directory.is_dir():
             scan(directory, "archive", directory.name)
+    for decision in ("keep", "reject"):
+        scan(quality / "automatic" / decision, "automatic")
     for bucket in ("review", "rejected"):
         for directory in sorted((quality / bucket).glob("*")):
             if not directory.is_dir() or not filename_component(directory.name):
@@ -148,6 +150,8 @@ def catalog_transfers(staged_upload, destination, result):
 
 def plan_transfers(archive, quality, frames, measurements, labels, verdicts, include_visual):
     for name, frame in frames.items():
+        if frame.bucket == "automatic":
+            continue
         source = frame.path
         label = labels.get(name)
         if frame.bucket == "bad":
@@ -176,6 +180,9 @@ def plan_transfers(archive, quality, frames, measurements, labels, verdicts, inc
             continue
 
         result = verdict if measured.verdict == "KEEP" or measured[:2] == verdict[:2] else measured
+        # Wait for both TTU measurements before moving even a conclusive geometry reject.
+        if frame.bucket == "staged" and name in verdicts and verdict.reason == AWAITING_MEASUREMENT.reason:
+            result = verdict
         if label == "bad":
             result = Geometry("REJECT", "sorted_as_bad", "visual label bad")
         elif label == "good" and measured.verdict == "KEEP":
@@ -222,6 +229,52 @@ def plan_transfers(archive, quality, frames, measurements, labels, verdicts, inc
         # Keep optional catalogs with their originating upload until the FITS is accepted.
         if result.verdict == "KEEP" and upload and destination.parent == archive / upload:
             yield from catalog_transfers(quality / "review" / upload, destination, result)
+
+
+def finalize_ttu(args, archive, quality, frames, measurements, labels, verdicts):
+    """Cron owns only TTU staging and its own two retry folders. Never sweep review or rejected."""
+    destination = args.finalize_ttu.resolve()
+    if not args.execute or not destination.is_dir() or not os.access(destination, os.W_OK | os.X_OK):
+        raise ArchiveError(f"Execution requires an existing writable archive: {destination}")
+    automatic = quality / "automatic"
+    keep, reject = automatic / "keep", automatic / "reject"
+    if any(p.is_symlink() for p in (automatic, keep, reject)):
+        raise ArchiveError("Automatic staging folders may not be symlinks")
+    staged = {}
+    accepted, rejected = [], []
+    for name, frame in frames.items():
+        if frame.bucket not in ("staged", "automatic"):
+            continue
+        if (measurements.get(name, {}).get("camera") not in PAIR_CAMERAS
+                or labels.get(name, "none") != "none" or name not in verdicts):
+            if frame.bucket == "automatic":
+                raise ArchiveError(f"Cannot confirm automatic decision for {frame.path}")
+            continue
+        if frame.bucket == "automatic":
+            # A previous run already recorded this decision but did not finish publishing.
+            (accepted if frame.path.parent == keep else rejected).append(frame.path)
+        else:
+            staged[name] = frame
+    transfers = []
+    for entry in plan_transfers(archive, quality, staged, measurements, labels, verdicts, False):
+        if not is_frame_name(entry.source.name):
+            continue
+        if entry.status == "planned" and entry.result.verdict in ("KEEP", "REJECT"):
+            good = entry.result.verdict == "KEEP"
+            target = (keep if good else reject) / entry.source.name
+            (accepted if good else rejected).append(target)
+            entry = replace(entry, destination=target)
+        transfers.append(entry)
+    if write_plan(args.plan, transfers, True, quality, labels, False):
+        return 2
+    for directory in {f.path.parent for f in staged.values()}:
+        if not directory.is_symlink() and not any(directory.iterdir()):
+            directory.rmdir()
+    finish_files(destination, accepted, rejected)
+    pending = sum(f.bucket == "review" and f.path.parent.name not in WAITING_REASONS for f in frames.values())
+    pending += sum(t.result.verdict == "REVIEW" and t.result.reason not in WAITING_REASONS for t in transfers)
+    print(f"Awaiting visual review: {pending}")
+    return 0
 
 
 def transfer_conflicts(transfers):
@@ -308,6 +361,7 @@ def main():
     reconcile.add_argument("--verdicts", type=Path, required=True)
     reconcile.add_argument("--plan", type=Path, required=True, help="new TSV path for the plan or move manifest")
     reconcile.add_argument("--execute", action="store_true")
+    reconcile.add_argument("--finalize-ttu", type=Path, help="publish staged TTU accepts and delete automatic rejects")
     reconcile.add_argument("--apply-visual", action="store_true", help="record staged visual decisions during execute")
     for command in (discovery, reconcile):
         command.add_argument("--workdir", type=Path, required=True)
@@ -327,6 +381,10 @@ def main():
         if args.command == "discover":
             return discover(frames, measurements, labels, args.with_upload)
         verdicts = read_verdicts(args.verdicts)
+        if args.finalize_ttu:
+            return finalize_ttu(args, archive, quality, frames, measurements, labels, verdicts)
+        if args.execute and (quality / SESSION).exists():
+            raise ArchiveError("Use archive_images.sh while a review session is open.")
         transfers = list(plan_transfers(archive, quality, frames, measurements, labels, verdicts,
                                         args.apply_visual or not args.execute))
         return write_plan(args.plan, transfers, args.execute, quality, labels, args.apply_visual)

@@ -1,0 +1,9 @@
+# Install as /etc/unmw-archive.conf, root-owned and readable by observers.
+# Only paths belong here. The graphical reviewer does not need local_config.sh.
+WORKDIR=/data_ssd/NMW-TexasTech/workdir
+ARCHIVE=/mnt/nmwttu1/NMW-TexasTech_archive
+VAST_DIR=/var/www/vast
+MOUNTS=(/data_ssd /mnt/nmwttu1 /mnt/nmwttu2)
+# Optional directory containing the nightly summary files and results_*.
+# Otherwise the sorter reads DATA_PROCESSING_ROOT from local_config.sh.
+# SUMMARY_DIR=/data_ssd/NMW-TexasTech/workdir

@@ -53,6 +53,8 @@
 # Usage:
 #   ./sort_workdir_images.sh [options]
 #     --execute                 move the files (default: report only)
+#     --ttu-cleanup             cron mode, TTU only. With --execute, permanently
+#                               delete OTHER files and staged uploads' intermediates
 #     --workdir DIR             work directory holding the img_* directories (default: IMAGE_DATA_ROOT from local_config.sh)
 #     --summary-dir DIR         directory holding the *_summary.html files and the results_*/vast_* directories
 #                               when it differs from the work directory (default: DATA_PROCESSING_ROOT
@@ -97,6 +99,7 @@ LIMIT=0
 ONLY=""
 KEEP_CATALOGS=0
 TOO_MANY_AS_GOOD=0
+TTU_CLEANUP=0
 
 # The exact message transient_factory_test31.sh writes when a field has fewer
 # than two reference images (historical "refereence" spelling; the pattern also
@@ -119,6 +122,7 @@ die() {
 while [ $# -gt 0 ]; do
  case "$1" in
   --execute) EXECUTE=1 ;;
+  --ttu-cleanup) TTU_CLEANUP=1 ;;
   --workdir) shift; WORKDIR="${1:-}" ;;
   --summary-dir) shift; SUMMARY_DIR="${1:-}" ;;
   --good) shift; DEST_GOOD="${1:-}" ;;
@@ -135,6 +139,9 @@ while [ $# -gt 0 ]; do
  shift
 done
 
+if [ "$TTU_CLEANUP" -eq 1 ] && [ "$KEEP_CATALOGS" -eq 1 ]; then
+ die "--ttu-cleanup cannot be combined with --keep-catalogs"
+fi
 case "$MIN_AGE_HOURS" in ''|*[!0-9]*) die "--min-age-hours needs a whole number of hours" ;; esac
 case "$LIMIT" in ''|*[!0-9]*) die "--limit needs a whole number" ;; esac
 if [ -n "$ONLY" ]; then
@@ -176,6 +183,10 @@ QUALITY_DIR="$WORKDIR/frame_quality"
 [ -n "$DEST_GOOD" ] || DEST_GOOD="$QUALITY_DIR/review"
 [ -n "$DEST_NOREF" ] || DEST_NOREF="$WORKDIR/no_reference_image"
 [ -n "$DEST_OTHER" ] || DEST_OTHER="$WORKDIR/other_images_to_delete"
+if [ "$TTU_CLEANUP" -eq 1 ]; then
+ [ "$DEST_GOOD" = "$QUALITY_DIR/review" ] || die "TTU cleanup requires the standard staging folder"
+ DEST_OTHER="PERMANENT DELETION"
+fi
 LOG_DIR="$WORKDIR/sort_workdir_images_logs"
 
 # A destination may not be the work directory itself, and a destination inside
@@ -193,7 +204,7 @@ check_destination() {
 }
 check_destination "--good" "$DEST_GOOD"
 check_destination "--noref" "$DEST_NOREF"
-check_destination "--other" "$DEST_OTHER"
+if [ "$TTU_CLEANUP" -eq 0 ]; then check_destination "--other" "$DEST_OTHER"; fi
 [ "$DEST_GOOD" != "$DEST_NOREF" ] && [ "$DEST_GOOD" != "$DEST_OTHER" ] && [ "$DEST_NOREF" != "$DEST_OTHER" ] || die "the three destinations must be different directories"
 
 MIN_AGE_SEC=$((MIN_AGE_HOURS * 3600))
@@ -264,6 +275,9 @@ classify() {
  : > "$LIST_GOOD" && : > "$LIST_OTHER" || die "cannot create the file lists in $RUN_TMP"
  name=$(basename "$d")
  S="${name#img_}"
+ if [ "$TTU_CLEANUP" -eq 1 ] && [[ "$S" != *_TTUQ[12]b1x1_* ]]; then
+  REASON="outside TTU cleanup policy"; return
+ fi
  if [ -z "$S" ] || [ "$S" = "$name" ]; then REASON="unexpected name"; return; fi
  case "$S" in *[[:space:]]*|*/*) REASON="unexpected characters in the name"; return ;; esac
  # a working copy of a run on this directory: vast_<S> or vast_reprocess_img_<S>_<key>
@@ -285,6 +299,9 @@ classify() {
   n_results=$((n_results + 1))
   st="${ROW_STATUS[$(basename "$results")]:-}"
   if [ -z "$st" ]; then REASON="results directory $(basename "$results") has no summary row (run not completed)"; return; fi
+  if [ "$TTU_CLEANUP" -eq 1 ]; then
+   case "$st" in OK|ERROR|"CAMERA STUCK"|"ROOF CLOSED") ;; *) REASON="unrecognized status $st"; return ;; esac
+  fi
   cm="${ROW_COMMENT[$(basename "$results")]:-}"
   if [ "$st" = "OK" ]; then
    any_ok=1
@@ -317,6 +334,16 @@ classify() {
    N_OTHER=$((N_OTHER + 1)); B_OTHER=$((B_OTHER + size))
   fi
  done < "$RUN_TMP/files"
+ if [ "$TTU_CLEANUP" -eq 1 ] && [ "$CAT" = GOOD ]; then
+  if [ -L "$DEST_GOOD/$name" ]; then CAT=SKIP; REASON="linked TTU staging directory"; return; fi
+  local staged=0
+  for f in "$DEST_GOOD/$name"/wcs_fd_*; do
+   if [ -f "$f" ] && [ ! -L "$f" ] && is_good_file "${f##*/}"; then staged=$((staged+1)); fi
+  done
+  if [ $((N_GOOD + staged)) -ne 2 ]; then
+   CAT=SKIP; REASON="expected two solved TTU exposures, found $N_GOOD here and $staged staged"; return
+  fi
+ fi
  # An interrupted GOOD upload can have only raw files left after staging.
  if [ "$CAT" = GOOD ] && [ $N_GOOD -eq 0 ] && [ ! -d "$DEST_GOOD/$name" ]; then
   CAT=OTHER; REASON="status OK but no wcs_fd_ images in the directory! $REASON"
@@ -376,7 +403,7 @@ list_destinations() {
   [ "${PLACED_FILES[$dest]:-0}" -gt 0 ] || continue
   [ $n -gt 0 ] || "$say" "$heading"
   n=$((n + 1))
-  case "$dest" in /*) shown="$dest" ;; *) shown="${PWD:-.}/$dest" ;; esac
+  case "$dest" in /*|"PERMANENT DELETION") shown="$dest" ;; *) shown="${PWD:-.}/$dest" ;; esac
   "$say" "   $shown (${PLACED_FILES[$dest]} files, $(gib "${PLACED_BYTES[$dest]}"))"
  done
  [ $n -gt 0 ] || "$say" "$none"
@@ -422,6 +449,7 @@ mkdir -p "$QUALITY_DIR" || die "cannot create $QUALITY_DIR"
 exec 8>>"$QUALITY_DIR/.archive_frame_quality.lock" || die "cannot open the archive quality lock file"
 flock -n 8 || die "archive frame quality operation in progress"
 for dir in "$DEST_GOOD" "$DEST_NOREF" "$DEST_OTHER" "$LOG_DIR"; do
+ if [ "$TTU_CLEANUP" -eq 1 ] && [ "$dir" = "$DEST_OTHER" ]; then continue; fi
  if [ ! -d "$dir" ]; then
   mkdir -p "$dir" || die "cannot create $dir"
   chown --reference="$WORKDIR" "$dir" 2>/dev/null || true
@@ -445,9 +473,11 @@ log "start: workdir=$WORKDIR good=$DEST_GOOD noref=$DEST_NOREF other=$DEST_OTHER
 move_files() {
  local cat="$1" name="$2" src="$3" list="$5" dest="$4/$2" f size status
  [ -s "$list" ] || return 0
- if [ ! -d "$dest" ]; then
+ if [ "$TTU_CLEANUP" -eq 1 ] && [ "$4" = "$DEST_OTHER" ]; then
+  dest="PERMANENT DELETION"
+ elif [ ! -d "$dest" ]; then
   mkdir -p "$dest" || stop "cannot create $dest"
-  chown --reference="$src" "$dest" 2>/dev/null || true
+  if [ "$TTU_CLEANUP" -eq 0 ]; then chown --reference="$src" "$dest" 2>/dev/null || true; fi
   # Keep frame_quality's inherited ACL on staged uploads.
   if [ "$4" != "$QUALITY_DIR/review" ]; then
    chmod --reference="$src" "$dest" 2>/dev/null || true
@@ -458,17 +488,19 @@ move_files() {
   status=moved
   if [ ! -f "$src/$f" ] || [ -L "$src/$f" ]; then
    status=error
+  elif [ "$TTU_CLEANUP" -eq 1 ] && [ "$4" = "$DEST_OTHER" ]; then
+   if rm -- "$src/$f"; then status=deleted; else status=error; fi
   elif [ -e "$dest/$f" ] || [ -L "$dest/$f" ]; then
    status=conflict
   elif ! python3 "$SCRIPTDIR/archive_move_file.py" "$src/$f" "$dest/$f"; then
    status=error
   fi
-  if [ "$status" = moved ]; then
+  if [ "$status" = moved ] || [ "$status" = deleted ]; then
    case "$size" in ''|*[!0-9]*) size=0 ;; esac
    count_placed "$4" 1 "$size"
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$cat" "$name" "$f" "$size" "$dest" "$src" "$status" >> "$MANIFEST" || stop "cannot update $MANIFEST"
-  [ "$status" = moved ] || stop "$status: $src/$f -> $dest/$f - inspect and rerun"
+  [ "$status" = moved ] || [ "$status" = deleted ] || stop "$status: $src/$f -> $dest/$f - inspect and rerun"
  done < "$list"
 }
 
@@ -489,6 +521,15 @@ while IFS=$'\t' read -r name cat _rest; do
  case "$CAT" in
   GOOD)
    move_files GOOD "$name" "$d" "$DEST_GOOD" "$LIST_GOOD"
+   if [ "$TTU_CLEANUP" -eq 1 ]; then
+    # Renames and cp --preserve can bypass the directory's default ACL.
+    for solved in "$DEST_GOOD/$name"/wcs_fd_*; do
+     if [ -f "$solved" ] && [ ! -L "$solved" ] && is_good_file "${solved##*/}"; then
+      chgrp --reference="$DEST_GOOD" -- "$solved" || stop "cannot set reviewer group for $solved"
+      chmod g+r -- "$solved" || stop "cannot share $solved with reviewers"
+     fi
+    done
+   fi
    move_files GOOD "$name" "$d" "$DEST_OTHER" "$LIST_OTHER"
    ;;
   NOREF) move_files NOREF "$name" "$d" "$DEST_NOREF" "$LIST_OTHER" ;;

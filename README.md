@@ -606,6 +606,25 @@ it would leave less free disk than the transient pipeline's own floor
 
 # Archive frame-quality review
 
+For routine TTU operation, follow the [setup and operator guide](NMW_archive_plan.txt).
+Install the path configuration, shared permissions and one daily cron job.
+Run `archive_images.sh --check` as `apache` to preview the sort. **Running
+`archive_images.sh` without arguments permanently deletes confirmed rejects
+and disposable intermediates.** It publishes accepted solved FITS directly
+in the configured archive and leaves visual decisions for the observer.
+
+In your own graphical terminal run `review_images`. X or right-click accepts
+one image and Q rejects it. Ctrl+C in the terminal pauses. At the pause or
+after the last image, press U to undo the last click, R to resume or F to
+archive accepted images and permanently delete the session's rejects.
+An interrupted session reopens with its decisions saved. Only one observer
+can use the queue at a time.
+
+## Manual staging and diagnostics
+
+These lower-level commands remain available for manual work. Avoid mixing
+them with the daily job or an open review session.
+
 Run the sorter and classifier from the same installed checkout as the work
 directory owner (on tau, `apache`). The sorter puts newly solved frames in
 `frame_quality/review/img_<upload>/`. The classifier publishes accepted frames
@@ -643,13 +662,26 @@ human cloud decision stay in review when the automatic verdict improves.
 Former automatic rejects that now qualify for another look also require
 a human decision. Visual bad files and their labels remain available.
 
+For QHY600M-TTU1 and QHY600M-TTU2, automatic sorting uses two exposures
+from the same camera and upload. Incomplete uploads wait in staging. A
+REJECT on either image rejects both, including when only one falls below
+15° elevation. Two REVIEW results go to visual review. KEEP plus REVIEW
+also sends both to review for `sky_structure` or `nearby_bad_uploads`.
+Otherwise KEEP plus REVIEW accepts both. Two KEEP results stay accepted.
+The verdict report records the individual decision when a companion
+changes the result. The classifier leaves automatic rejects in
+`frame_quality/rejected/` and accepted FITS in `good_wcs_fd_images/img_*/`.
+
 Run visual review as the user who owns the graphical session and can write to
 `frame_quality`. On tau, open a terminal on the `kirx` VNC desktop.
 The queue and blind-sample reviewers use `pgfv` from
 `VAST_REFERENCE_COPY` in the installed unmw `local_config.sh`. A reviewer
 without read access to that file can pass `--viewer /path/to/pgfv`.
-X accepts the displayed target and Q rejects it. Ctrl+C pauses the session.
-The next run resumes with the remaining frames. Milky Way structure and uniform
+X or right-click accepts the displayed target and Q rejects it. Each TTU
+image in review gets its own decision, even across classifier runs.
+To correct a mistake, press Ctrl+C in the terminal, run the undo command
+printed there, then restart review. The next run resumes with the remaining
+frames. Milky Way structure and uniform
 attenuation can be acceptable. Look for patchy extinction or stellar losses
 that vary across the field. The `--with-context` option opens available
 comparison images first. X or Q closes a comparison without recording a
@@ -675,18 +707,18 @@ cell must also lose at least 0.10 mag more than the median cell. This keeps
 uniform dimming in a field with a fixed stellar pattern out of this rejection.
 
 ```sh
-python3 review_archive_frames.py --workdir "$workdir" review --pass primary
+python3 review_archive_frames.py --workdir "$workdir" review
 python3 review_archive_frames.py --workdir "$workdir" review sky_structure --with-context
 python3 review_archive_frames.py --workdir "$workdir" undo
 python3 review_archive_frames.py --workdir "$workdir" relabel "$frame" good
 ```
 
-Run the classifier with `--execute` again after the primary review. An
-unlabelled automatic KEEP goes directly to `rejected/reviewed_bad_mate/`
-when a mate from the same upload, camera and observing night received a
-bad primary review or a measured `patchy_extinction` rejection. The verdict
-records the mate in `review_evidence`. Explicit visual decisions take precedence
-over this rule.
+Use the first command for the whole queue. To review in two passes,
+start with `review --pass primary`. Run the classifier with `--execute`
+again after review.
+For cameras outside the TTU pair policy, a bad primary review or measured
+`patchy_extinction` can still reject an unlabelled KEEP from the same
+upload, camera and observing night as `reviewed_bad_mate`.
 
 The `nearby_bad_uploads` queue still requires visual review. Both nearest
 independent uploads with evidence must be bad, share the target's camera and

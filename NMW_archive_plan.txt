@@ -1,0 +1,379 @@
+NMW-TexasTech image archive on tau
+Operator and installation guide
+========================================================================
+
+DAILY USE
+
+In a terminal on your own graphical desktop or VNC session, run
+
+    review_images
+
+    In pgfv         X or right-click accepts this exposure
+                    Q rejects this exposure
+    In the terminal Ctrl+C pauses review
+
+The next image opens immediately after each vote. At a pause or after
+the last image the terminal shows the last decision and the totals.
+
+    [U] Undo last    [R] Resume    [F] Finish
+
+Press a single letter without Enter. U reopens the last image you voted
+on. Correct it with X or Q. R resumes at the undecided image. F moves
+the accepted FITS files to the flat archive, then permanently deletes
+this session's rejects. Unseen images stay in review. F also works
+partway through a queue. There is no second confirmation.
+
+Example
+    You press Q by mistake on image 17. With image 18 open, press Ctrl+C
+    in the terminal, then U. Image 17 reopens. Press X. Image 18 returns.
+
+Until F, each decision is saved under good/ or bad/ and journaled. If
+the terminal closes, start review_images again. The menu shows the
+saved decisions. Press R to continue or F to finish them. Any authorized
+observer can resume the shared session. Only one can review at a time.
+An unexpected viewer exit leaves the current image pending. After F,
+permanent removals cannot be undone.
+
+Cron runs as apache. It never needs an X display. Reviewers use their own
+display. No switching to apache, setting DISPLAY or granting apache access
+to another user's display is needed.
+
+
+1. INSTALL ON TAU ONCE
+------------------------------------------------------------------------
+
+The following commands are for the administrator, in a root Bash shell.
+Use the deployed checkout containing these changes. Pause old archive
+cron entries first. Finish any old-style review and export before the
+cutover. Keep pending review images where they are. The new job does
+not sweep old good_wcs_fd_images, rejected, good/, bad/ or
+other_images_to_delete folders.
+
+    app=/var/www/tau.kirx.net/cgi-bin/unmw
+    work=/data_ssd/NMW-TexasTech/workdir
+    quality=/mnt/nmwttu2/frame_quality
+    archive=/mnt/nmwttu1/NMW-TexasTech_archive
+    cd "$app"
+    for disk in /data_ssd /mnt/nmwttu1 /mnt/nmwttu2; do
+        mountpoint "$disk" || exit 1
+    done
+    test "$(readlink -f "$work/frame_quality")" = "$quality" || exit 1
+    test -d "$quality" && test -d "$archive" || exit 1
+    df -h "$work" "$quality" "$archive"
+    ls -ld "$work" "$quality" "$archive"
+    ls -l /var/www/vast/pgfv /var/www/vast/util/archive_frame_quality
+    command -v python3 flock getfacl setfacl mountpoint
+    for account in apache kirx katbarnh eaydi; do
+        id "$account" || exit 1
+    done
+
+Stop if the paths or accounts differ. Commands below assume the two
+storage disks are mounted. Use the real directory paths above for ACL
+work. The symlink at workdir/frame_quality stays in place.
+
+The job uses Bash, GNU coreutils and findutils, util-linux, Python 3.9+
+and the existing VaST installation. Install the acl package if getfacl
+or setfacl is missing. On Gentoo the package is sys-apps/acl.
+Keep the existing local_config.sh readable by apache. Its IMAGE_DATA_ROOT,
+IMAGE_ARCHIVE_DIR and VAST_REFERENCE_COPY should match the paths below.
+The sorter uses DATA_PROCESSING_ROOT to locate summaries if needed.
+
+Install the shared, non-secret path configuration once. Inspect an existing
+configuration instead of replacing it on upgrades.
+
+    if [ ! -e /etc/unmw-archive.conf ]; then
+        install -o root -g root -m 0644 archive_images.conf.example /etc/unmw-archive.conf
+    fi
+    cat /etc/unmw-archive.conf
+
+Expected settings on tau
+
+    WORKDIR=/data_ssd/NMW-TexasTech/workdir
+    ARCHIVE=/mnt/nmwttu1/NMW-TexasTech_archive
+    VAST_DIR=/var/www/vast
+    MOUNTS=(/data_ssd /mnt/nmwttu1 /mnt/nmwttu2)
+
+Both commands check all listed mounts before doing any work. Keep this
+file root-owned. It contains Bash assignments. Do not put passwords or
+the contents of local_config.sh in it.
+
+Install the observer command from a trusted checkout. This lets observers
+run it without giving them read access to the private CGI configuration.
+Repeat these install commands whenever updating the reviewer or its helpers.
+
+    bin=/usr/local/libexec/unmw-review
+    install -d -o root -g root -m 0755 "$bin" /usr/local/bin
+    install -o root -g root -m 0755 review_images archive_images.sh "$bin/"
+    install -o root -g root -m 0644 review_archive_frames.py archive_move_file.py nmw_coord_lib.py "$bin/"
+    if [ ! -e /usr/local/bin/review_images ]; then
+        ln -s "$bin/review_images" /usr/local/bin/review_images
+    fi
+    readlink -f /usr/local/bin/review_images
+    test -x "$app/archive_images.sh" || exit 1
+
+The link should resolve to /usr/local/libexec/unmw-review/review_images.
+The cron job uses the deployed checkout in $app. It needs the updated
+sorter, classifier, queue, context, reviewer and move helper together.
+
+
+2. GROUP AND PERMISSIONS
+------------------------------------------------------------------------
+
+Only add trusted observers. Members can create, rename and remove files
+in the shared directories. A directory needs both write and search
+permission to move an entry out of it. Read permission on a FITS file
+alone does not grant this.
+
+    getent group nmwarchive >/dev/null || groupadd nmwarchive
+    for account in apache kirx katbarnh eaydi; do
+        usermod -aG nmwarchive "$account" || exit 1
+    done
+    getent group nmwarchive
+
+Save the existing permissions before changing them. Run this while the
+queue is idle. These commands deliberately avoid recursing through the
+multi-terabyte archive or the rest of the work directory.
+
+    mkdir -p "$quality/review"
+    backup="/root/nmw-archive-acl-$(date +%Y%m%d-%H%M%S).txt"
+    getfacl -p "$archive" "$quality" > "$backup"
+    getfacl -R -p "$quality/review" >> "$backup"
+    for f in measurements.txt labels.txt review_actions.tsv .archive_frame_quality.lock .review.lock; do
+        if [ -e "$quality/$f" ]; then getfacl -p "$quality/$f" >> "$backup"; fi
+    done
+    echo "$backup"
+
+Set apache as the owner of the working ledgers and the two storage roots.
+The setgid bit passes the directory group to new subdirectories. Default
+ACLs supply shared access on new files and folders. The separate find
+commands fix existing review folders such as reassess_review/good and bad.
+
+    chown apache:nmwarchive "$quality" "$archive"
+    chmod g+rws "$quality" "$archive"
+    setfacl -m g::rwx,m::rwx,d:g::rwx,d:m::rwx "$quality" "$archive"
+
+    find "$quality/review" -type d -exec chgrp nmwarchive {} +
+    find "$quality/review" -type d -exec chmod g+rws {} +
+    find "$quality/review" -type d -exec setfacl -m g::rwx,m::rwx,d:g::rwx,d:m::rwx {} +
+    find "$quality/review" -type f -name 'wcs_fd_*' -exec chgrp nmwarchive {} +
+    find "$quality/review" -type f -name 'wcs_fd_*' -exec setfacl -m g::r-- {} +
+
+    for f in measurements.txt labels.txt review_actions.tsv .archive_frame_quality.lock .review.lock; do
+        touch "$quality/$f"
+        chown apache:nmwarchive "$quality/$f"
+        setfacl -m g::rw-,m::rw- "$quality/$f"
+    done
+    install -d -o apache -g nmwarchive -m 0700 "$quality/automatic"
+
+The automatic folder is a private retry area for apache. Keep it free
+of manually placed files. The archive root needs write access. Existing
+archived FITS files do not need ownership changes. The main work
+directory and the program checkout stay under their existing ownership.
+Do not use recursive chmod 777 or change the ownership of /mnt.
+
+All four users should start a new login session after the group change.
+Reconnect to a newly started desktop session if a running VNC desktop
+still has the old groups. The cron job obtains its groups when it starts.
+The Apache web server does not need to launch the reviewer.
+
+
+3. CHECK ACCESS BEFORE ENABLING DELETION
+------------------------------------------------------------------------
+
+Still as root, check access for each account with temporary empty files.
+The apache account removes each probe file. This tests the
+permission that failed in reassess_review/good.
+
+    for account in apache kirx katbarnh eaydi; do
+        sudo -u "$account" -- id
+        sudo -u "$account" -- test -x /var/www/vast/pgfv || exit 1
+        sudo -u "$account" -- test -r "$quality/measurements.txt" || exit 1
+        sudo -u "$account" -- test -w "$quality/labels.txt" || exit 1
+        sudo -u "$account" -- test -w "$quality/review_actions.tsv" || exit 1
+        for dir in "$quality" "$quality/review" "$archive"; do
+            probe=$(sudo -u "$account" -- mktemp "$dir/.nmw-access-XXXXXXXX") || exit 1
+            sudo -u apache -- rm -- "$probe" || exit 1
+        done
+        sudo -u "$account" -- find "$quality/review" -type d \( ! -writable -o ! -executable \) -print
+    done
+
+There should be no inaccessible directories. If a check fails, inspect
+the full path with namei -l and inspect the directory with getfacl -p.
+Check that the ACL mask permits rwx on directories.
+
+Preview the sorter as apache. This checks the mounts and lists the
+disposable data under PERMANENT DELETION. It writes a preview plan.
+It does not run the classifier or change the images.
+
+    sudo -u apache -- "$app/archive_images.sh" --check
+
+Inspect the summary and the plan in $work/sort_workdir_images_logs/.
+Confirm the 48-hour threshold and the selected uploads before running
+the live command in the next section.
+
+4. FIRST LIVE RUN AND DAILY CRON
+------------------------------------------------------------------------
+
+This step permanently deletes disposable files and automatic rejects.
+First run it by hand as apache. The action is identical to the daily job.
+
+    sudo -u apache -- "$app/archive_images.sh"
+    echo "exit status $?"
+
+Expect exit status 0. Read the last two lines for the counts archived,
+permanently deleted and awaiting review. The earlier camera table includes
+historical measurements. Later fits may give old frames different scores.
+Those rows are not a list of files moved by this run.
+
+Use one cron entry only. Remove any old standalone sorter or classifier
+jobs for this work directory to avoid processing uploads twice. Check
+both the apache crontab and /etc/cron.d/. On tau, use the system cron
+directory, which includes the account name after the five time fields.
+
+    crontab -u apache -l
+    grep -nE 'sort_workdir_images|archive_frame_quality|archive_images' /etc/cron.d/*
+
+Install the following after the live run succeeds. It runs daily at
+10:00 in the server's local time. Adjust the hour if necessary.
+
+    install -d -o root -g root -m 0755 /var/log/unmw
+    touch /var/log/unmw/archive.log
+    chown apache:nmwarchive /var/log/unmw/archive.log
+    chmod 0640 /var/log/unmw/archive.log
+    cat > /etc/cron.d/unmw-archive <<'CRON'
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+0 10 * * * apache /var/www/tau.kirx.net/cgi-bin/unmw/archive_images.sh >> /var/log/unmw/archive.log 2>&1
+CRON
+    chown root:root /etc/cron.d/unmw-archive
+    chmod 0644 /etc/cron.d/unmw-archive
+
+On Gentoo with OpenRC and Cronie, verify the daemon is running.
+
+    rc-service cronie status
+
+If Cronie is installed but disabled, enable and start it.
+
+    rc-update add cronie default
+    rc-service cronie start
+
+If logrotate is installed, rotate the daily log as follows.
+
+    cat > /etc/logrotate.d/unmw-archive <<'ROTATE'
+/var/log/unmw/archive.log {
+    weekly
+    rotate 12
+    compress
+    missingok
+    notifempty
+    create 0640 apache nmwarchive
+}
+ROTATE
+
+Check the next run with
+
+    tail -n 40 /var/log/unmw/archive.log
+    grep -E 'Archived [0-9]+ FITS|Awaiting visual review|ERROR:|STOP:' /var/log/unmw/archive.log | tail -n 20
+
+The sorter also writes plan and manifest TSV files to
+workdir/sort_workdir_images_logs. The classifier writes verdicts and
+moves TSV files under frame_quality. The moves file records placement
+into the automatic retry folders and the review queue. The final count
+in the log confirms publication and cleanup.
+
+
+5. REVIEWERS AND OPTIONAL SUDO ACCESS
+------------------------------------------------------------------------
+
+As kirx, katbarnh or eaydi, open a new graphical terminal and run
+
+    id
+    echo "$DISPLAY"
+    /usr/local/bin/review_images
+
+Use the same command as apache if that account owns the graphical
+session. If /usr/local/bin is in PATH, just type review_images.
+For an X authorization error, start the command as the desktop owner.
+The command does not modify X access controls.
+
+For a regular new reviewer, use the group from section 2. For an
+occasional authorized observer who needs sudo, a group-only sudo rule
+keeps their own user ID for pgfv. Grant this only to someone trusted
+with the same archive permissions. The sudo command runs the complete
+reviewer with the archive group. It needs no root or apache shell.
+
+As root, use visudo -f /etc/sudoers.d/unmw-review and put these two
+lines in the file, replacing guestobserver with the real login.
+
+Defaults!/usr/local/bin/review_images env_keep += "DISPLAY XAUTHORITY"
+guestobserver ALL = (:nmwarchive) /usr/local/bin/review_images ""
+
+Check the policy with visudo -c. From their own desktop the observer runs
+
+    sudo -g nmwarchive -- /usr/local/bin/review_images
+
+The empty argument string in the rule permits the no-argument command.
+Keep the installed command, its code and configuration root-owned.
+
+
+6. WHAT IS MOVED, DELETED OR LEFT ALONE
+------------------------------------------------------------------------
+
+The daily job processes TTUQ1b1x1 and TTUQ2b1x1 uploads at least 48 hours
+old. It skips active runs, missing summaries, unknown statuses and other
+camera names. It leaves NOREF images in no_reference_image for later use.
+A completed OTHER failure loses all regular files in that upload. For a
+GOOD upload, the sorter requires two solved exposures, including any
+already staged from a partial run. It stages those FITS files first,
+then removes all remaining intermediates and the empty source directory.
+It never sweeps the old other_images_to_delete directory.
+
+Each TTU exposure is measured individually. Failed or incomplete
+measurements stay for retry. An altitude below 15 degrees rejects the
+exposure. Exactly 15 degrees passes that cut. For a completed pair the
+first matching rule wins, in either order.
+
+    Either REJECT                          Reject both
+    REVIEW + REVIEW                        Review both
+    KEEP + REVIEW for sky_structure        Review both
+    KEEP + REVIEW for nearby_bad_uploads   Review both
+    KEEP + another completed REVIEW        Accept both
+    KEEP + KEEP                            Accept both
+
+Only solved wcs_fd_ FITS images are published directly under
+/mnt/nmwttu1/NMW-TexasTech_archive/ with their original basenames.
+No catalogs, sidecars or img_* directories are copied to the archive.
+Automatically rejected images are permanently removed in the daily run.
+A review decision always applies to one displayed image only. Cron does
+not finalize an observer's staged decisions. The legacy review and
+reconciliation commands are for separate manual workflows.
+
+A failed transfer or existing archive name stops publication. Check
+disk space, permissions and the conflicting name. The source stays in
+frame_quality/automatic/{keep,reject} for an automatic retry, or in
+the review reason's good/ or bad/ folder for a manual retry. Do not
+empty these folders. Resolve the problem, then rerun the daily command
+as apache or restart review_images and press F as appropriate. Completed
+transfers stay complete. A session may be resumed by another observer.
+
+If the log reports a failed measurement, inspect frame_quality/pending/
+and retry after correcting the problem. For an inherited bad ACL, repeat
+the checks in section 3. When pgfv opens but cannot display an image,
+an unexpected exit is left pending. Do not treat that as a Q vote.
+
+To stop automation, move /etc/cron.d/unmw-archive outside /etc/cron.d.
+This prevents future starts. Let any running job finish. To restore
+saved permissions during maintenance, inspect the backup from section 2
+and use setfacl --restore="$backup" on the original host. This cannot
+restore deleted files.
+
+The December 20 replay used a copy of the measurements and temporary
+files. Of 4,472 exposures, 2,152 were accepted, 2,164 rejected and 156
+sent to review. The replay left the live archive untouched.
+
+Reference manuals
+
+    https://man7.org/linux/man-pages/man1/setfacl.1.html
+    https://man7.org/linux/man-pages/man5/crontab.5.html
+    https://manpages.debian.org/trixie/sudo/sudoers.5.en.html
+    https://manpages.debian.org/trixie/sudo/sudo.8.en.html

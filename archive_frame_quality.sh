@@ -56,8 +56,9 @@
 #
 # Forced photometry can use the frames in good/ as soon as they are sorted by eye.
 # Fastplot checks review/ and rejected/ including their good/ and bad/ folders.
-# A bad primary review or patchy extinction rejects an unlabelled KEEP from the same
-# upload. Two nearby bad uploads can send an automatic KEEP to a second visual review.
+# TTU pairs are routed after individual checks. Any REJECT rejects both. A KEEP
+# settles a REVIEW unless sky_structure or nearby_bad_uploads calls for review
+# of both exposures. Once queued for visual review each decision is independent.
 #
 # DRY RUN BY DEFAULT: frames are measured (that is kept), but nothing is moved without
 # --execute. Run it as the owner of the work directory (sudo -u apache); a lock file keeps two
@@ -66,6 +67,7 @@
 # Usage:
 #   ./archive_frame_quality.sh [options]
 #     --execute               move the frames (default: measure and report only)
+#     --finalize-ttu DIR      cron only, publish new TTU accepts flat and permanently delete rejects
 #     --geometry-only         recheck visually good frames against the elevation, Sun and Moon cuts
 #                             using saved measurements. Add --execute to move the rejects.
 #     --measure-only          measure the new frames and stop (for the first pass over the archive)
@@ -182,9 +184,11 @@ LIMIT=0
 LABEL_SAMPLE_DIR=""
 LABEL_SAMPLE_N=0
 READ_LABELS_DIR=""
+FINALIZE_TTU=""
 while [ $# -gt 0 ]; do
  case "$1" in
   --execute) EXECUTE=1 ;;
+  --finalize-ttu) shift; FINALIZE_TTU="${1:-}"; [ -n "$FINALIZE_TTU" ] || die "--finalize-ttu needs a directory" ;;
   --geometry-only) GEOMETRY_ONLY=1 ;;
   --measure-only) MEASURE_ONLY=1 ;;
   --workdir) shift; WORKDIR="${1:-}" ;;
@@ -198,6 +202,10 @@ while [ $# -gt 0 ]; do
  esac
  shift
 done
+if [ -n "$FINALIZE_TTU" ]; then
+ [ "$EXECUTE" -eq 1 ] && [ "$MEASURE_ONLY" -eq 0 ] && [ "$GEOMETRY_ONLY" -eq 0 ] || die "--finalize-ttu needs a full --execute run"
+ [ -d "$FINALIZE_TTU" ] && [ -w "$FINALIZE_TTU" ] || die "archive unavailable: $FINALIZE_TTU"
+fi
 [[ "$JOBS" =~ ^[0-9]+$ ]] && [ "$JOBS" -ge 1 ] || die "--jobs wants a positive number"
 [[ "$LIMIT" =~ ^[0-9]+$ ]] || die "--limit wants a number"
 if [ -n "$LABEL_SAMPLE_DIR" ]; then
@@ -950,7 +958,11 @@ if [ "$SANITY_FAILED" -ne 0 ]; then
  exit 3
 fi
 if [ "$EXECUTE" -eq 1 ]; then
- EXECUTE_ARGS+=(--apply-visual)
+ if [ -n "$FINALIZE_TTU" ]; then
+  EXECUTE_ARGS+=(--finalize-ttu "$FINALIZE_TTU")
+ else
+  EXECUTE_ARGS+=(--apply-visual)
+ fi
  PLAN="$QUALITY_DIR/moves_${RUN_STAMP}.tsv"
 else
  PLAN="$QUALITY_DIR/plan_${RUN_STAMP}.tsv"

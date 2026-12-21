@@ -10,7 +10,67 @@ from pathlib import Path
 import sys
 from typing import NamedTuple
 
-from review_archive_frames import FOLLOWUP_REASONS, measurement_result, measurement_rows
+from archive_quality_queue import WAITING_REASONS, archive_frames
+from review_archive_frames import FOLLOWUP_REASONS, PAIR_CAMERAS, measurement_result, measurement_rows
+
+
+REVIEW_BOTH = {"sky_structure", "nearby_bad_uploads"}
+
+
+class Verdict(NamedTuple):
+    name: str
+    upload: str
+    verdict: str
+    reason: str
+    camera: str
+    field: str
+    details: str
+
+    def route(self, verdict, reason):
+        details = f"{self.details} individual={self.verdict}/{self.reason}"
+        return self._replace(verdict=verdict, reason=reason, details=details.strip())
+
+
+def route_pairs(rows, frames, labels):
+    """Apply the two-exposure rule only to active, automatically judged TTU uploads."""
+    results = {row.name: row for row in rows}
+    uploads = defaultdict(list)
+    in_review = set()
+    for row in results.values():
+        frame = frames.get(row.name)
+        if not frame or row.camera not in PAIR_CAMERAS:
+            continue
+        key = row.camera, row.upload
+        if labels.get(row.name, "none") != "none" or frame.bucket in ("good", "bad"):
+            in_review.add(key)
+            continue
+        if frame.bucket == "review" and frame.path.parent.name not in WAITING_REASONS:
+            # Once handed to pgfv, a new fit or a click on another frame cannot recall it.
+            in_review.add(key)
+            if row.reason not in WAITING_REASONS:
+                results[row.name] = row.route("REVIEW", frame.path.parent.name)
+            continue
+        uploads[key].append(row)
+
+    for key, members in uploads.items():
+        if len(members) != 2 or any(row.reason in WAITING_REASONS for row in members):
+            for row in members:
+                if frames[row.name].bucket == "staged" and row.reason not in WAITING_REASONS:
+                    # A failed move can leave just one of two review files in staging.
+                    reason = "review_companion" if key in in_review else "awaiting_measurement"
+                    results[row.name] = row.route("REVIEW", reason)
+            continue
+        first, second = members
+        for row, mate in ((first, second), (second, first)):
+            if row.verdict == "REJECT":
+                continue
+            if mate.verdict == "REJECT":
+                results[row.name] = row.route("REJECT", "rejected_companion")
+            elif row.verdict == "KEEP" and mate.verdict == "REVIEW" and mate.reason in REVIEW_BOTH:
+                results[row.name] = row.route("REVIEW", "review_companion")
+            elif row.verdict == "REVIEW" and mate.verdict == "KEEP" and row.reason not in REVIEW_BOTH:
+                results[row.name] = row.route("KEEP", "accepted_companion")
+    return results.values()
 
 
 class Pointing(NamedTuple):
@@ -93,12 +153,13 @@ def contextual_verdicts(rows, labels, origins, measurements):
             if verdict == "REVIEW":
                 reviewed_uploads[key].append((point, name, label))
             # Refitting a field baseline can turn a reviewed bad mate into an automatic KEEP.
-            if label == "bad" and verdict in ("REVIEW", "KEEP"):
+            if camera not in PAIR_CAMERAS and label == "bad" and verdict in ("REVIEW", "KEEP"):
                 bad_mates[key].append(name)
         elif (label == "none" and (verdict, reason) == ("REVIEW", "transparency")
               and " cloud_sky_zp_corr=" in f" {details}"):
             patchy_frames.add(name)
-            bad_mates[key].append(name)
+            if camera not in PAIR_CAMERAS:
+                bad_mates[key].append(name)
             cloudy_uploads[key].append((point, name, "bad"))
     neighborhoods = defaultdict(list)
     # Measured clouds also supply nearby evidence without a click. Keep the human
@@ -145,7 +206,7 @@ def contextual_verdicts(rows, labels, origins, measurements):
                     verdict, reason = "REVIEW", "nearby_bad_uploads"
             if evidence:
                 details += " review_evidence=" + ",".join(sorted(evidence))
-        yield (name, upload, verdict, reason, camera, field, (details + " " + primary).strip())
+        yield Verdict(name, upload, verdict, reason, camera, field, (details + " " + primary).strip())
 
 
 def main():
@@ -159,7 +220,9 @@ def main():
     with args.primary.open(newline="") as stream:
         rows = list(csv.reader(stream, delimiter="\t"))
     output = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-    output.writerows(contextual_verdicts(rows, labels, primary_review_origins(args.quality), measurement_rows(args.quality)))
+    frames = archive_frames(args.quality.parent / "good_wcs_fd_images", args.quality)
+    individual = contextual_verdicts(rows, labels, primary_review_origins(args.quality), measurement_rows(args.quality))
+    output.writerows(route_pairs(individual, frames, labels))
 
 
 if __name__ == "__main__":

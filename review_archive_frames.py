@@ -11,10 +11,14 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import termios
+import tty
 from typing import NamedTuple
 
 from archive_move_file import move_file
@@ -27,7 +31,9 @@ MAX_MOON_BRIGHTENING_MAG = 0.75
 MAX_SUN_ALT_DEG = -18.0
 FRAME_GLOB = "wcs_fd_*"
 FRAME_EXTENSIONS = (".fits", ".fit", ".fts", ".fits.fz", ".fit.fz", ".fts.fz")
-FOLLOWUP_REASONS = {"reviewed_bad_mate", "nearby_bad_uploads"}
+FOLLOWUP_REASONS = {"reviewed_bad_mate", "nearby_bad_uploads", "review_companion"}
+PAIR_CAMERAS = {"QHY600M-TTU1", "QHY600M-TTU2"}
+SESSION = ".review_session"
 
 
 class ArchiveError(Exception):
@@ -167,7 +173,7 @@ def record_label(stream, labels, frame, label):
 
 
 @contextmanager
-def archive_lock(quality, inherited_fd=None):
+def archive_lock(quality, inherited_fd=None, *, wait=False):
     path = quality / ".archive_frame_quality.lock"
     if inherited_fd is not None:
         if not os.path.samestat(path.stat(), os.fstat(inherited_fd)):
@@ -177,7 +183,7 @@ def archive_lock(quality, inherited_fd=None):
         return
     with path.open("r" if path.exists() else "a") as stream:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stream, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ArchiveError("Archive is busy. Retry after the current operation finishes.") from exc
         yield
@@ -507,7 +513,7 @@ def review_context(archive, quality):
     return details, paths
 
 
-def review(archive, quality, viewer, reason, with_context=False, review_pass="all"):
+def pending_images(quality, reason=None, review_pass="all"):
     if reason and not re.fullmatch(r"[a-z_]+", reason):
         raise ArchiveError("Pass a review folder name such as sky_structure")
     pending = quality / "review"
@@ -523,9 +529,15 @@ def review(archive, quality, viewer, reason, with_context=False, review_pass="al
         if is_frame(path):
             images.append(path)
     images.sort(key=lambda p: (p.parent.name in FOLLOWUP_REASONS, p))
+    return images
+
+
+def review(archive, quality, viewer, reason, with_context=False, review_pass="all"):
+    pending = quality / "review"
+    images = pending_images(quality, reason, review_pass)
     index = MeasurementIndex(quality)
     details, paths = review_context(archive, quality) if with_context else ({}, {})
-    print(f"{len(images)} pending frames. In pgfv, X marks good and Q marks bad. Ctrl+C stops.", flush=True)
+    print(f"{len(images)} pending frames. In pgfv, X or right-click accepts and Q rejects this image only.", flush=True)
     if images and viewer is None:
         viewer = configured_pgfv()
     for image in images:
@@ -553,11 +565,147 @@ def review(archive, quality, viewer, reason, with_context=False, review_pass="al
             change_decision(quality, "review", image, destination, label)
 
 
+def finish_files(destination, accepted, rejected):
+    """Publish regular FITS files directly at the archive root before deleting any rejects."""
+    if not destination.is_dir() or not os.access(destination, os.W_OK | os.X_OK):
+        raise ArchiveError(f"Archive unavailable or not writable: {destination}")
+    seen = set()
+    for path in accepted + rejected:
+        if not is_frame(path) or path.name in seen or path.parent.is_symlink():
+            raise ArchiveError(f"Missing, unsafe or duplicate FITS file: {path}")
+        if os.path.lexists(destination / path.name):
+            raise ArchiveError(f"Archive name already exists: {destination / path.name}")
+        seen.add(path.name)
+    for path in accepted:
+        move_frame(path, destination / path.name)
+    for path in rejected:
+        if not is_frame(path):
+            raise ArchiveError(f"Reject changed before removal: {path}")
+        path.unlink()
+    print(f"Archived {len(accepted)} FITS files. Permanently deleted {len(rejected)} rejects.", flush=True)
+
+
+def session_votes(quality, start):
+    """Replay just this session's clicks. Finished files disappear from the staging folders."""
+    votes = {}
+    with (quality / "review_actions.tsv").open(newline="") as journal:
+        if not 0 <= start <= os.fstat(journal.fileno()).st_size:
+            raise ArchiveError("Review journal was truncated during the session")
+        journal.seek(start)
+        for _, action, name, original, target, _, label in csv.reader(journal, delimiter="\t"):
+            if action == "undo":
+                votes.pop(name, None)
+                continue
+            source = Path(original)
+            if (action != "review" or not is_frame_name(name) or label not in ("good", "bad")
+                    or source.name != name or source.parent.parent != quality / "review"
+                    or not filename_component(source.parent.name) or source.parent.name.startswith("img_")
+                    or source.parent.is_symlink() or Path(target) != source.parent / label / name):
+                raise ArchiveError(f"Unexpected review entry for {name}. Check review_actions.tsv.")
+            votes[name] = Path(target)
+    return [p for p in votes.values() if os.path.lexists(p)]
+
+
+def menu_key():
+    if not sys.stdin.isatty():
+        return sys.stdin.read(1).upper()
+    fd = sys.stdin.fileno()
+    settings = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        return sys.stdin.read(1).upper()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, settings)
+
+
+def review_session(archive, quality, destination, viewer):
+    marker = quality / SESSION
+    with archive_lock(quality, wait=True):
+        if marker.exists():
+            start = int(marker.read_text())
+            votes = session_votes(quality, start)
+        else:
+            with open_review_journal(quality) as journal:
+                start = journal.tell()
+            votes = []
+        eligible = {r["frame"] for r in measurement_rows(quality)
+                    if r.get("camera") in PAIR_CAMERAS and measurement_result(r).verdict == "KEEP"}
+        images = [p for p in pending_images(quality) if p.name in eligible]
+        if not images and not votes:
+            marker.unlink(missing_ok=True)
+            print("No TTU images awaiting visual review.")
+            return
+        if not marker.exists():
+            marker.write_text(str(start))
+    print(f"{len(images)} pending. {len(votes)} decisions saved. X/right-click accepts, Q rejects.")
+    print("Ctrl+C in this terminal opens Undo / Resume / Finish.", flush=True)
+    index = MeasurementIndex(quality)
+    images.reverse()
+    paused = bool(votes)
+    while True:
+        if paused or not images:
+            good = [p for p in votes if p.parent.name == "good"]
+            bad = [p for p in votes if p.parent.name == "bad"]
+            if votes:
+                print(f"Last decision   {votes[-1].parent.name.upper()}   {votes[-1].name}")
+            print(f"{len(images)} pending. Finish will archive {len(good)} and permanently delete {len(bad)}.")
+            print("[U] Undo last    [R] Resume    [F] Finish", flush=True)
+            key = menu_key()
+            if not key:
+                print("Session saved. Run review_images to resume.")
+                return
+            if key == "F":
+                with archive_lock(quality, wait=True):
+                    labels = read_labels(quality)
+                    if (votes != session_votes(quality, start)
+                            or any(labels.get(p.name) != p.parent.name for p in votes)
+                            or any(index.get(p.name)[1].verdict != "KEEP" for p in good)):
+                        raise ArchiveError("Decisions or measurements changed. Check staged files before finishing.")
+                    finish_files(destination, good, bad)
+                    marker.unlink()
+                return
+            if key == "U" and votes:
+                last = votes[-1]
+                with archive_lock(quality, wait=True):
+                    undo_decision(archive, quality, last.name)
+                images.append(last.parent.parent / last.name)
+                votes.pop()
+            elif key != "R" or not images:
+                continue
+            paused = False
+        image = images[-1]
+        before = image.stat()
+        print(f"Viewing {image.name}  ({len(images)} left)", flush=True)
+        try:
+            status = subprocess.run([viewer, "--", image]).returncode
+        except KeyboardInterrupt:
+            status = -signal.SIGINT
+        if status not in (0, 150):
+            if status not in (-signal.SIGINT, 130):
+                print(f"pgfv exited with code {status}. The image remains pending.", file=sys.stderr)
+            paused = True
+            continue
+        label = "good" if status == 0 else "bad"
+        with archive_lock(quality, wait=True):
+            if not is_frame(image) or not os.path.samestat(before, image.stat()):
+                raise ArchiveError(f"Frame changed while pgfv was open: {image}")
+            target = stage_destination(archive, quality, image, label, index)
+            if target != image.parent / label / image.name:
+                raise ArchiveError(f"Geometry changed for {image}. Left pending.")
+            change_decision(quality, "review", image, target, label)
+        votes.append(target)
+        images.pop()
+        print("Ctrl+C in terminal for Undo / Resume / Finish.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sun-limit", action="version", version=str(MAX_SUN_ALT_DEG), help=argparse.SUPPRESS)
     parser.add_argument("--workdir", type=Path, required=True)
     commands = parser.add_subparsers(dest="command", required=True)
+    session = commands.add_parser("session", help="review individual TTU frames and finish in the terminal")
+    session.add_argument("--archive", type=Path, required=True)
+    session.add_argument("--viewer", required=True)
     view = commands.add_parser("review", help="open pending REVIEW frames in pgfv")
     view.add_argument("reason", nargs="?")
     view.add_argument("--viewer", help="pgfv executable (default: VAST_REFERENCE_COPY/pgfv from local_config.sh)")
@@ -588,7 +736,16 @@ def main():
     if not quality.is_dir():
         raise ArchiveError(f"Expected frame_quality under {workdir}")
 
-    if args.command == "geometry-index":
+    if args.command == "session":
+        with (quality / ".review.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ArchiveError("Another observer is reviewing images.") from exc
+            review_session(archive, quality, args.archive.resolve(), args.viewer)
+    elif (quality / SESSION).exists() and args.command in ("review", "relabel", "undo", "apply-labels", "geometry", "import-labels"):
+        raise ArchiveError("A review session is open. Use review_images to resume or finish it.")
+    elif args.command == "geometry-index":
         with args.measurements_output.open("w") if args.measurements_output else nullcontext() as output:
             for row in measurement_rows(quality):
                 print(row["frame"], *measurement_result(row), sep="\t")
@@ -605,7 +762,14 @@ def main():
         if incomplete:
             raise ArchiveError(f"{len(incomplete)} incomplete measurements will be retried. First: {incomplete[0]}")
     elif args.command == "review":
-        review(archive, quality, args.viewer, args.reason, args.with_context, args.review_pass)
+        undo = shlex.join(["python3", __file__, "--workdir", str(workdir), "undo"])
+        hint = f"To undo the last decision, run\n  {undo}"
+        print(f"Ctrl+C in the terminal stops review. {hint}", flush=True)
+        try:
+            review(archive, quality, args.viewer, args.reason, args.with_context, args.review_pass)
+        except KeyboardInterrupt:
+            print(f"\nReview stopped. {hint}")
+            raise
     elif args.command == "effective-labels":
         for name, label in effective_labels(quality).items():
             print(name, label, sep="\t")
@@ -633,7 +797,7 @@ if __name__ == "__main__":
         sys.exit("Run this script from a terminal.")
     try:
         main()
-    except (ArchiveError, OSError, subprocess.CalledProcessError) as error:
+    except (ArchiveError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(2)
     except KeyboardInterrupt:

@@ -163,7 +163,8 @@ def test_pgfv_click_can_be_undone(workdir, status, label):
     viewer = workdir.parent / "pgfv"
     viewer.write_text(f"#!/bin/sh\nexit {status}\n")
     viewer.chmod(0o755)
-    helper(workdir, "review", "sky_structure", "--viewer", viewer)
+    review = helper(workdir, "review", "sky_structure", "--viewer", viewer)
+    assert f'review_archive_frames.py --workdir {workdir} undo' in review.stdout
     staged = source.parent / label / source.name
     assert staged.is_file() and not source.exists()
     assert effective_label(workdir, source.name) == label
@@ -171,6 +172,206 @@ def test_pgfv_click_can_be_undone(workdir, status, label):
     helper(workdir, "undo")
     assert source.is_file() and not staged.exists()
     assert effective_label(workdir, source.name) == "none"
+
+
+@pytest.mark.parametrize("left,right,expected", [
+    ("KEEP clear", "KEEP clear", "KEEP"),
+    ("KEEP clear", "REVIEW transparency", "KEEP"),
+    ("KEEP clear", "REVIEW few_field_frames", "KEEP"),
+    ("KEEP clear", "REVIEW sky_structure", "REVIEW"),
+    ("KEEP clear", "REVIEW nearby_bad_uploads", "REVIEW"),
+    ("REVIEW transparency", "REVIEW sky_structure", "REVIEW"),
+    ("KEEP clear", "REJECT low_elevation", "REJECT"),
+    ("REVIEW nearby_bad_uploads", "REJECT clouds", "REJECT"),
+    ("REJECT patchy_extinction", "REJECT low_elevation", "REJECT"),
+])
+def test_ttu_automatic_pair_routing(left, right, expected):
+    from archive_quality_context import Verdict, route_pairs
+    from archive_quality_queue import Frame
+
+    rows = [Verdict(name, "img_test", *result.split(), "QHY600M-TTU2", "Test", "")
+            for name, result in (("a", left), ("b", right))]
+    frames = {row.name: Frame(Path(row.name), "staged", row.upload) for row in rows}
+    for order in (rows, rows[::-1]):
+        routed = list(route_pairs(order, frames, {}))
+        assert [row.verdict for row in routed] == [expected, expected]
+        for before, after in zip(order, routed):
+            if before.verdict != expected:
+                assert f"individual={before.verdict}/{before.reason}" in after.details
+            else:
+                assert before == after
+
+
+def test_ttu_altitude_veto_waits_for_companion_and_survives_rerun(workdir):
+    folder = "frame_quality/review/img_test"
+    quality = workdir / "frame_quality"
+    low = frame(workdir, "low", folder, camera="QHY600M-TTU1", center_alt="14.99", status="GEOMETRY_ONLY")
+    classifier(workdir, "--execute")
+    assert low.is_file()
+    other = frame(workdir, "boundary", folder, camera="QHY600M-TTU1", center_alt="15")
+    for _ in range(2):
+        classifier(workdir, "--execute")
+        assert (quality / "rejected" / "low_elevation" / low.name).is_file()
+        assert (quality / "rejected" / "rejected_companion" / other.name).is_file()
+        assert effective_label(workdir, other.name) == "none"
+
+
+def test_ttu_resume_partial_review_transfer_keeps_both_pending(workdir):
+    quality = workdir / "frame_quality"
+    first = frame(workdir, "a", "frame_quality/review/sky_structure", camera="QHY600M-TTU2")
+    second = frame(workdir, "b", "frame_quality/review/img_test", camera="QHY600M-TTU2")
+    classifier(workdir, "--execute")
+    assert first.is_file()
+    assert (quality / "review" / "review_companion" / second.name).is_file()
+    assert not (quality / "labels.txt").read_text()
+
+
+def setup_observer(workdir, monkeypatch):
+    archive = workdir.parent / "Archive"
+    archive.mkdir()
+    config = workdir.parent / "archive.conf"
+    config.write_text(f"WORKDIR={workdir}\nARCHIVE={archive}\nVAST_DIR={workdir.parent}/vast\n"
+                      f"MOUNTS=(/)\nSUMMARY_DIR={workdir}\n")
+    monkeypatch.setenv("UNMW_ARCHIVE_CONFIG", str(config))
+    viewer = workdir.parent / "vast" / "pgfv"
+    # Use one scripted viewer exit per invocation. 130 simulates a terminal interrupt.
+    viewer.write_text('#!/bin/sh\ncd "$(dirname "$0")" || exit 1\necho "$2" >> viewed\n'
+                      'read -r status < keys || exit 1\nsed -i 1d keys\nexit "$status"\n')
+    viewer.chmod(0o755)
+    return archive
+
+
+def observe(workdir, keys, menu, check=True):
+    (workdir.parent / "vast" / "keys").write_text("".join(f"{k}\n" for k in keys))
+    return subprocess.run([REPO / "review_images"], text=True, input=menu, capture_output=True, check=check, timeout=15)
+
+
+def test_review_images_undo_resume_and_split_decisions(workdir, monkeypatch):
+    archive = setup_observer(workdir, monkeypatch)
+    folder = "frame_quality/review/transparency"
+    a, b = [frame(workdir, k, folder, camera="QHY600M-TTU1") for k in ("a", "b")]
+    other = frame(workdir, "unknown", folder)
+    stale = frame(workdir, "old", folder + "/bad", "bad", camera="QHY600M-TTU1")
+    session = observe(workdir, [150, 130, 0, 130, 0, 150], "URUF")
+    viewed = (workdir.parent / "vast" / "viewed").read_text().splitlines()
+    assert viewed == [str(p) for p in (a, b, a, b, b, b)]
+    assert "archive 1 and permanently delete 1" in session.stdout
+    assert list(archive.iterdir()) == [archive / a.name]
+    assert effective_label(workdir, a.name) == "good" and effective_label(workdir, b.name) == "bad"
+    assert not list(workdir.rglob(b.name))
+    assert not (b.parent / "bad" / b.name).exists()
+    assert stale.exists() and other.exists()
+    assert not (workdir / "frame_quality" / ".review_session").exists()
+
+
+def test_review_images_disconnect_cron_and_early_finish(workdir, monkeypatch):
+    archive = setup_observer(workdir, monkeypatch)
+    a, b, c = [frame(workdir, k, "frame_quality/review/sky_structure", camera="QHY600M-TTU2")
+               for k in ("a", "b", "c")]
+    assert "Session saved" in observe(workdir, [0, 150, 1], "").stdout
+    classifier(workdir, "--execute", "--finalize-ttu", archive)
+    assert (a.parent / "good" / a.name).is_file() and (b.parent / "bad" / b.name).is_file()
+    assert not list(archive.iterdir())
+    (archive / a.name).write_text("existing")
+    assert "already exists" in observe(workdir, [], "F", check=False).stderr
+    assert (archive / a.name).read_text() == "existing"
+    assert (b.parent / "bad" / b.name).is_file()
+    (archive / a.name).unlink()
+    observe(workdir, [], "F")
+    assert (archive / a.name).is_file() and c.exists()
+    assert not (b.parent / "bad" / b.name).exists()
+    assert effective_label(workdir, c.name) == "none"
+
+
+def test_daily_ttu_workflow(workdir, monkeypatch):
+    archive = setup_observer(workdir, monkeypatch)
+    summary = workdir / "night_summary.html"
+    quality = workdir / "frame_quality"
+    common = dict(camera="QHY600M-TTU1", moon_sky_brightening="0")
+    for i in range(6):
+        frame(workdir, f"ref{i}", "good_wcs_fd_images/img_ref", "good", img_dir="img_ref", **common)
+
+    def upload(key, status="OK", comment="done", count=2, camera="TTUQ1b1x1"):
+        name = f"img_2026-12-21_Test_{camera}_{key}"
+        result = "results_20261221_" + name[4:]
+        (workdir / result).mkdir()
+        with summary.open("a") as stream:
+            stream.write(f"<tr><td><span class='status-ok'>{status}</span></td>"
+                         f"<td><a href='./{result}/' target='_blank'>log</a></td><td>{comment}</td></tr>\n")
+        source = workdir / name
+        source.mkdir()
+        (source / "raw.fits").write_text("raw")
+        (source / "catalog.cat").write_text("catalog")
+        images = []
+        for i in range(count):
+            alt = "14.9" if key == "low" and i == 0 else "15"
+            images.append(frame(workdir, f"{key}{i}", name, img_dir=name, center_alt=alt, **common))
+        for p in source.iterdir():
+            os.utime(p, (1, 1))
+        return source, images
+
+    good, accepted = upload("clear")
+    low, rejected = upload("low")
+    other, _ = upload("failure", "ERROR", "passing clouds", 0)
+    noref, _ = upload("noref", "ERROR", "ERROR: too few refereence images for the field", 0)
+    single, _ = upload("incomplete", count=1)
+    unknown, _ = upload("other", camera="Different")
+    old = workdir / "other_images_to_delete" / "existing"
+    old.parent.mkdir()
+    old.touch()
+    pending = frame(workdir, "pending", "frame_quality/review/transparency", camera="QHY600M-TTU1")
+    def daily(*args):
+        return subprocess.run([REPO / "archive_images.sh", *args], text=True, capture_output=True, timeout=20)
+
+    preview = daily("--check")
+    assert preview.returncode == 0 and "PERMANENT DELETION" in preview.stdout
+    assert good.exists() and other.exists()
+    conflict = archive / accepted[0].name
+    conflict.write_text("previous")
+    failed = daily()
+    assert failed.returncode == 2 and "already exists" in failed.stderr, (failed.stdout, failed.stderr)
+    assert conflict.read_text() == "previous"
+    assert all((quality / "automatic" / "reject" / p.name).is_file() for p in rejected)
+    conflict.unlink()
+    for _ in range(2):
+        result = daily()
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert sorted(p.name for p in archive.iterdir()) == sorted(p.name for p in accepted)
+        assert not any(p.exists() for p in (good, low, other, noref))
+        assert all(p.exists() for p in (old, pending, single, unknown))
+        assert (workdir / "no_reference_image" / noref.name / "raw.fits").exists()
+        assert not list((quality / "automatic").glob("*/*.fits"))
+        assert not list((quality / "review").glob("img_*/*.fits"))
+
+
+def test_ttu_reconciliation_between_clicks_leaves_second_vote_independent(workdir):
+    quality = workdir / "frame_quality"
+    common = dict(camera="QHY600M-TTU1", jd="2461001.1", center_ra="100", center_dec="5",
+                  site_lon="0", moon_sky_brightening="0")
+    first, second = [frame(workdir, key, "frame_quality/review/img_test", **common) for key in ("a", "b")]
+    classifier(workdir, "--execute")
+    pending = quality / "review" / "few_field_frames"
+    assert (pending / first.name).is_file() and (pending / second.name).is_file()
+    viewer = workdir.parent / "pgfv"
+    viewer.write_text(f'#!/bin/sh\ncase "$2" in *{first.name}) exit 150;; *) exit 1;; esac\n')
+    viewer.chmod(0o755)
+    review = helper(workdir, "review", "--viewer", viewer, check=False)
+    assert "remains pending" in review.stderr
+    assert (pending / "bad" / first.name).is_file()
+
+    # New baselines now make the unclicked exposure look clear.
+    for i in range(6):
+        frame(workdir, f"ref{i}", "good_wcs_fd_images/img_ref", "good", img_dir="img_ref", **common)
+    classifier(workdir, "--execute")
+    assert (pending / second.name).is_file()
+    assert effective_label(workdir, second.name) == "none"
+    viewer.write_text("#!/bin/sh\nexit 0\n")
+    helper(workdir, "review", "--viewer", viewer)
+    classifier(workdir, "--execute")
+    assert (workdir / "good_wcs_fd_images" / "img_test" / second.name).is_file()
+    assert (pending / "bad" / first.name).is_file()
+    assert effective_label(workdir, first.name) == "bad"
+    assert effective_label(workdir, second.name) == "good"
 
 
 def test_relabel_and_undo_applied_good_decision(workdir):
