@@ -565,8 +565,16 @@ def review(archive, quality, viewer, reason, with_context=False, review_pass="al
             change_decision(quality, "review", image, destination, label)
 
 
-def finish_files(destination, accepted, rejected):
+def finish_files(destination, accepted, rejected, *, show_progress=False):
     """Publish regular FITS files directly at the archive root before deleting any rejects."""
+    def progress(action, done, total):
+        if not show_progress or not total:
+            return
+        if sys.stdout.isatty():
+            print(f"\r{action}  {done}/{total}", end="\n" if done == total else "", flush=True)
+        elif done == 0:
+            print(f"{action} ({total} total)...", flush=True)
+
     if not destination.is_dir() or not os.access(destination, os.W_OK | os.X_OK):
         raise ArchiveError(f"Archive unavailable or not writable: {destination}")
     seen = set()
@@ -576,12 +584,16 @@ def finish_files(destination, accepted, rejected):
         if os.path.lexists(destination / path.name):
             raise ArchiveError(f"Archive name already exists: {destination / path.name}")
         seen.add(path.name)
-    for path in accepted:
+    progress("Archiving accepted images", 0, len(accepted))
+    for number, path in enumerate(accepted, 1):
         move_frame(path, destination / path.name)
-    for path in rejected:
+        progress("Archiving accepted images", number, len(accepted))
+    progress("Permanently deleting rejected images", 0, len(rejected))
+    for number, path in enumerate(rejected, 1):
         if not is_frame(path):
             raise ArchiveError(f"Reject changed before removal: {path}")
         path.unlink()
+        progress("Permanently deleting rejected images", number, len(rejected))
     print(f"Archived {len(accepted)} FITS files. Permanently deleted {len(rejected)} rejects.", flush=True)
 
 
@@ -655,13 +667,15 @@ def review_session(archive, quality, destination, viewer):
                 print("Session saved. Run review_images to resume.")
                 return
             if key == "F":
+                print("F received. Waiting for access to the archive...", flush=True)
                 with archive_lock(quality, wait=True):
+                    print("Checking saved decisions and FITS files...", flush=True)
                     labels = read_labels(quality)
                     if (votes != session_votes(quality, start)
                             or any(labels.get(p.name) != p.parent.name for p in votes)
                             or any(index.get(p.name)[1].verdict != "KEEP" for p in good)):
                         raise ArchiveError("Decisions or measurements changed. Check staged files before finishing.")
-                    finish_files(destination, good, bad)
+                    finish_files(destination, good, bad, show_progress=True)
                     marker.unlink()
                 return
             if key == "U" and votes:

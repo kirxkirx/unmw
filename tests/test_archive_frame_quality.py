@@ -256,6 +256,10 @@ def test_review_images_undo_resume_and_split_decisions(workdir, monkeypatch):
     viewed = (workdir.parent / "vast" / "viewed").read_text().splitlines()
     assert viewed == [str(p) for p in (a, b, a, b, b, b)]
     assert "archive 1 and permanently delete 1" in session.stdout
+    messages = ["F received", "Checking saved decisions", "Archiving accepted images",
+                "Permanently deleting rejected images", "Archived 1 FITS"]
+    positions = [session.stdout.index(message) for message in messages]
+    assert positions == sorted(positions)
     assert list(archive.iterdir()) == [archive / a.name]
     assert effective_label(workdir, a.name) == "good" and effective_label(workdir, b.name) == "bad"
     assert not list(workdir.rglob(b.name))
@@ -273,7 +277,11 @@ def test_review_images_disconnect_cron_and_early_finish(workdir, monkeypatch):
     assert (a.parent / "good" / a.name).is_file() and (b.parent / "bad" / b.name).is_file()
     assert not list(archive.iterdir())
     (archive / a.name).write_text("existing")
-    assert "already exists" in observe(workdir, [], "F", check=False).stderr
+    conflict = observe(workdir, [], "F", check=False)
+    assert "already exists" in conflict.stderr
+    assert "F received" in conflict.stdout and "Checking saved decisions" in conflict.stdout
+    assert "Archiving accepted images" not in conflict.stdout
+    assert "Permanently deleting rejected images" not in conflict.stdout
     assert (archive / a.name).read_text() == "existing"
     assert (b.parent / "bad" / b.name).is_file()
     (archive / a.name).unlink()
