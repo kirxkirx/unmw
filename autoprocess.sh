@@ -1106,6 +1106,25 @@ if [ -s "$UNMW_SCRIPT_DIR_FOR_MONITORING/monitoring_update.py" ] && [ -d "$IMAGE
  fi
 fi
 ############################################################################
+# The VaST factory may process several fields in one run. Save the inputs
+# from the normal faint pass, but defer all measurements until the verdict.
+unset UNMW_SPACECRAFT_HOOK UNMW_SPACECRAFT_RUN UNMW_SPACECRAFT_LOG
+if [ "${UNMW_SPACECRAFT_MEASURE:-}" = "yes" ];then
+ UNMW_SPACECRAFT_LOG="$UNMW_SPACECRAFT_STATE/measure.log"
+ if [[ "$UNMW_SPACECRAFT_STATE" = /* && -d "$UNMW_SPACECRAFT_STATE" &&
+       "$UNMW_SPACECRAFT_RELEASE" = /* && -L "$UNMW_SPACECRAFT_RELEASE" && -d "$UNMW_SPACECRAFT_RELEASE" &&
+       "$UNMW_SPACECRAFT_PYTHON" = /* && -f "$UNMW_SPACECRAFT_PYTHON" && -x "$UNMW_SPACECRAFT_PYTHON" &&
+       -r "$UNMW_SCRIPT_DIR_FOR_MONITORING/spacecraft_service/worker.py" ]] &&
+    (umask 077; : >> "$UNMW_SPACECRAFT_LOG") &&
+    UNMW_SPACECRAFT_RUN=$(mktemp -d "$UNMW_SPACECRAFT_STATE/run.XXXXXXXX" 2>> "$UNMW_SPACECRAFT_LOG");then
+  export UNMW_SPACECRAFT_RUN UNMW_SPACECRAFT_LOG
+  export UNMW_SPACECRAFT_HOOK="$UNMW_SCRIPT_DIR_FOR_MONITORING/spacecraft_service/worker.py"
+ else
+  unset UNMW_SPACECRAFT_RUN UNMW_SPACECRAFT_LOG
+  echo "Warning: skipping spacecraft measurements, check worker, state and release settings" | tee -a "$AUTOPROCESS_LOG"
+ fi
+fi
+############################################################################
 # Until the transient search has finished, its verdict is pending: the
 # plate-solved wcs_* images appear in the image directory while the run is
 # still going, and a manual monitoring rescan must not measure them yet
@@ -1277,6 +1296,28 @@ fi
 # the ledgers (a rejected run's verdict was recorded right after the factory)
 if [ "$RUN_VERDICT" = "ok" ];then
  record_transient_search_verdict "$RUN_VERDICT" "$RUN_VERDICT_REASON"
+fi
+# Only now is the final report available, including errors raised after
+# the faint pass. Apply the same additional checks as combine_reports.sh
+# before allowing a spacecraft search. This is separate from the verdict
+# used by source monitoring. --finish also cleans up on rejected uploads.
+if [ -n "${UNMW_SPACECRAFT_RUN:-}" ];then
+ SPACECRAFT_VERDICT="$RUN_VERDICT"
+ if [ "$RUN_VERDICT" = "ok" ] && ! (
+  source "$UNMW_SCRIPT_DIR/report_helpers.sh" || exit 1
+  report=transient_report/index.html
+  [ -s "$report" ] && [ -r "$report" ] || exit 1
+  if nmw_report_too_large "$report" ;then exit 1; fi
+  grep --quiet 'Processing fields' "$report" && grep --quiet 'Processing complete!' "$report" &&
+   ! grep --quiet 'ERROR' "$report" && nmw_summary_candidates_allowed "$report"
+ ) >> "$UNMW_SPACECRAFT_LOG" 2>&1 ;then
+  SPACECRAFT_VERDICT=error
+  echo "$VAST_RESULTS_DIR_FILENAME spacecraft search skipped (report failed summary checks)" >> "$UNMW_SPACECRAFT_LOG"
+ fi
+ if ! "$UNMW_SPACECRAFT_PYTHON" "$UNMW_SPACECRAFT_HOOK" --finish "$SPACECRAFT_VERDICT" >> "$UNMW_SPACECRAFT_LOG" 2>&1 ;then
+  echo "Warning: spacecraft measurement or ingest failed, see the private measurement log" | tee -a "$AUTOPROCESS_LOG"
+ fi
+ unset UNMW_SPACECRAFT_HOOK UNMW_SPACECRAFT_RUN UNMW_SPACECRAFT_LOG
 fi
 ##
 UNIXSEC_STOP=$(date +%s)

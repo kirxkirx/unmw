@@ -1,0 +1,7 @@
+astropy>=5.3
+numpy
+scipy
+Pillow>=9.2
+jplephem
+pyerfa
+beautifulsoup4

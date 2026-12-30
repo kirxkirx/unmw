@@ -13,7 +13,7 @@ export URL_OF_DATA_PROCESSING_ROOT="http://scan.sai.msu.ru/unmw/uploads"
 # unless SHOW_MANUAL_UPLOAD_LINK below is set to yes), and
 # git_unmw_automated_update.sh refreshes the pages after every successful
 # code update. When unset, the pages must be copied to htdocs manually
-# after every update (all links visible):
+# after every update (the optional spacecraft link needs generate_htdocs.sh):
 #   cp move_to_htdocs/* /var/www/example.com/htdocs/unmw/
 #export HTDOCS_DIR="/var/www/scan.sai.msu.ru/htdocs/unmw"
 
@@ -32,6 +32,33 @@ export URL_OF_DATA_PROCESSING_ROOT="http://scan.sai.msu.ru/unmw/uploads"
 # as the automated astrocam-go uploads rely on it; see the README for the
 # recommended way to password-protect it with Apache.
 #export SHOW_MANUAL_UPLOAD_LINK=yes
+
+# Selected distant spacecraft. All switches default off. Each host may
+# enable the VaST identification query independently of serving or measuring.
+#export VAST_SPACECRAFT_URL="https://tau.kirx.net/cgi-bin/unmw/spacecraft.py"
+# Optional persistent client file for suspensions and Project Pluto backoff.
+# Use a writable parent directory on each reader, outside the document root.
+#export VAST_SPACECRAFT_STATE="/var/lib/unmw/spacecraft_service_state.json"
+
+# On the serving host, enable the API for predictions and orbit sources.
+# The public page, previews and MPC downloads require both switches. Run
+# generate_htdocs.sh after changing them to refresh the navigation link.
+# Set RELEASE to the current symlink in the offline publisher's release tree.
+#export UNMW_SPACECRAFT_API=yes
+#export UNMW_SPACECRAFT_WEB=no
+#export UNMW_SPACECRAFT_RELEASE="/var/lib/unmw/spacecraft/current"
+
+# Only the host measuring TTU pairs needs these additional settings. Prepare
+# private state and the initial release outside the web roots before enabling
+# MEASURE. Keep STATE on persistent storage separate from the FITS archive.
+# The worker needs the same RELEASE setting even with the API disabled.
+# Orbit publication is a separate offline step.
+#export UNMW_SPACECRAFT_MEASURE=yes
+#export UNMW_SPACECRAFT_STATE="/var/lib/unmw/spacecraft"
+#export UNMW_SPACECRAFT_PYTHON="/var/www/spacecraft-venv/bin/python3"
+#export UNMW_SPACECRAFT_GAIA="/data_ssd/GaiaDR2"
+# Optional override for the TTU calibration tree containing the camera masks.
+#export UNMW_SPACECRAFT_CALIBRATION="/var/lib/unmw/calibration"
 
 # Log of suspicious file names sent to the upload endpoint (upload.py): the
 # names of file parts of an upload request and of members of the uploaded

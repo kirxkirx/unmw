@@ -88,89 +88,6 @@ if [ -z "$URL_OF_DATA_PROCESSING_ROOT" ];then
  URL_OF_DATA_PROCESSING_ROOT="http://vast.sai.msu.ru/unmw/uploads"
 fi
 
-# How many candidates a single-field report may contain and still be included in
-# the combined report. A field over the limit is dropped from the combined report
-# COMPLETELY - it is not truncated - so these limits should be set generously.
-# All four may be exported in local_config.sh to tune a particular host.
-#
-# Raised from 20/100/60/9 in 2026-09 together with the more sensitive
-# NMW-TexasTech detection settings (SExtractor DETECT_THRESH 2.0 and
-# MIN_SNR_TRANSIENT_DETECTION 4.5) that roughly double the number of candidates
-# on a crowded field. Measured on 600 production fields (2026-09-08..10): five
-# fields were dropped with the old limits, twelve would be with doubled counts,
-# five again with these values.
-#
-# The number of candidates with no identification allowed in one field.
-# This is the strictest of the three gates - it applies no matter how few
-# candidates the field has in total.
-if [ -z "$MAX_UNIDENTIFIED_CANDIDATES_FOR_COMBINED_LIST" ];then
- MAX_UNIDENTIFIED_CANDIDATES_FOR_COMBINED_LIST=40
-fi
-# The total number of candidates allowed in one field when most of them are
-# already identified (known variable stars, asteroids etc.)
-# Raised from 200 to 400 in 2026-11, together with the same limit in VaST's
-# transient_factory_test31.sh. On the night of 2026-11-03 CDS VizieR was down and
-# the ESA Gaia archive failed intermittently, so the Gaia known-star check found
-# nothing in many runs: crowded Milky Way fields reported up to 222 candidates,
-# almost all of them known variable stars, which the filtered list hides anyway
-# (Vul-01 8 unidentified of 222, Cyg-08 5 of 217), and these two were dropped
-# from the combined list. In the 338 NMW-TexasTech summary pages of
-# 2025-12..2026-11 (58969 field reports) no other field with at most 19
-# unidentified candidates had more than 200 candidates; the fields with more
-# candidates and more unidentified ones are still caught by the limits on
-# unidentified candidates. The outage raised the unidentified counts only to
-# 13 at most, so those limits stay.
-if [ -z "$MAX_CANDIDATES_FOR_COMBINED_LIST_IF_MOST_ARE_KNOWN" ];then
- MAX_CANDIDATES_FOR_COMBINED_LIST_IF_MOST_ARE_KNOWN=400
-fi
-# The total number of candidates allowed in one field otherwise
-if [ -z "$MAX_CANDIDATES_FOR_COMBINED_LIST_DEFAULT" ];then
- MAX_CANDIDATES_FOR_COMBINED_LIST_DEFAULT=120
-fi
-# Number of unidentified candidates up to which the higher total limit applies.
-# Keep this in step with MAX_UNIDENTIFIED_CANDIDATES_FOR_RELAXED_LIMIT in VaST's
-# util/transients/transient_factory_test31.sh
-if [ -z "$MAX_UNIDENTIFIED_CANDIDATES_FOR_RELAXED_LIMIT" ];then
- MAX_UNIDENTIFIED_CANDIDATES_FOR_RELAXED_LIMIT=19
-fi
-
-# The high-priority fields: crowded Galactic Center region fields where a real
-# transient is most likely to hide among the many known variable stars. They are
-# always included in the combined report, however many candidates they have.
-# The same list drives two things on the VaST side (HIGH_PRIORITY_FIELDS in
-# util/transients/transient_factory_test31.sh): the same lifting of the
-# candidate-number limits, and an extra, more sensitive SExtractor pass.
-# Exporting HIGH_PRIORITY_FIELDS from local_config.sh sets it for both scripts -
-# autoprocess.sh sources local_config.sh before running the VaST factory, and
-# this script sources it above. The built-in default below must stay in step
-# with the one in the VaST script for standalone runs.
-# Field names are matched EXACTLY - no patterns, no substrings.
-if [ -z "$HIGH_PRIORITY_FIELDS" ];then
- HIGH_PRIORITY_FIELDS="Sco6 Oph-08-Q1b1x1 Oph-08-Q2b1x1 Sco-04-Q1b1x1 Sco-04-Q2b1x1 Sgr-04-Q1b1x1 Sgr-04-Q2b1x1 242"
-fi
-
-function is_high_priority_field {
- # Check if the field name provided as the first argument is one of the
- # high-priority fields listed in HIGH_PRIORITY_FIELDS above.
- # Returns 0 (true) if it is, 1 (false) otherwise.
- local field_to_check
- local known_high_priority_field
-
- field_to_check="$1"
-
- if [ -z "$field_to_check" ];then
-  return 1
- fi
-
- for known_high_priority_field in $HIGH_PRIORITY_FIELDS ;do
-  if [ "$field_to_check" = "$known_high_priority_field" ];then
-   return 0
-  fi
- done
-
- return 1
-}
-
 # Low disk space alerts. All the cameras share the disk, so they are about the
 # whole server, not about one camera.
 #  - The warning: when the free space is below its soft limit
@@ -961,11 +878,7 @@ for INPUT_DIR in $INPUT_LIST_OF_RESULT_DIRS ;do
  # check file size before doing any grep
  command -v stat &>/dev/null
  if [ $? -eq 0 ];then
-  INPUT_HTML_FILE_SIZE_BYTES=$(stat --format="%s" "$INPUT_DIR/index.html")
-  INPUT_HTML_FILE_SIZE_MB=$(echo "$INPUT_HTML_FILE_SIZE_BYTES" | awk '{printf "%.0f",$1/(1024*1024)}')
-  #TEST=$(echo "$INPUT_HTML_FILE_SIZE_MB>100" | bc -ql)
-  #if [ $TEST -eq 1 ];then
-  if echo "$INPUT_HTML_FILE_SIZE_MB" | awk '{ exit ($1 > 100 ? 0 : 1) }'; then
+  if nmw_report_too_large "$INPUT_DIR/index.html" ;then
    # too large file error
    HOST=$(hostname)
    HOST="@$HOST"
@@ -999,31 +912,7 @@ Reports on the individual fields may be found at $URL_OF_DATA_PROCESSING_ROOT/au
  fi
 
  debug_log "CAMERA=$CAMERA: adding $INPUT_DIR to combined report"
- FIELD=$(grep 'Processing fields' "$INPUT_DIR/index.html" | sed 's:Processing:processing:g' | sed 's:processing fields::g' | sed 's:<br>::g' | awk '{print $1}')
- 
- # Count how many candidates are listed in HTML file (and are to be inserted in the combined report)
- NUMBER_OF_CANDIDATE_TRANSIENTS=$(grep 'script' "$INPUT_DIR/index.html" | grep -c 'printCandidateNameWithAbsLink')
- # Because we use 'grep -c' NUMBER_OF_CANDIDATE_TRANSIENTS will always be set to a number, possibly 0
- 
- # See how many unidentified candidates are there (there shouldn't be too many real ones per field)
- NUMBER_OF_UNIDENTIFIED_CANDIDATES=$(grep 'Found' "$INPUT_DIR/index.html" | grep 'unidentified candidates (excluding asteroids, hot pixels and known' | awk '{printf "%d", $2}') 
- # if NUMBER_OF_UNIDENTIFIED_CANDIDATES is not set, set it to a special value to signify we might have a problem parsing the output file
- if [ -z "$NUMBER_OF_UNIDENTIFIED_CANDIDATES" ];then
-  NUMBER_OF_UNIDENTIFIED_CANDIDATES="99999"
- fi
- 
- # Always include the high-priority crowded Galactic Center region fields
- IS_GALACTIC_CENTER_CANDIDATE_LIMIT_EXEMPT_FIELD="no"
- if is_high_priority_field "$FIELD" ;then
-  IS_GALACTIC_CENTER_CANDIDATE_LIMIT_EXEMPT_FIELD="yes"
- fi
- # Use a higher total candidate limit if most candidates are already identified
- if [ $NUMBER_OF_UNIDENTIFIED_CANDIDATES -le $MAX_UNIDENTIFIED_CANDIDATES_FOR_RELAXED_LIMIT ];then
-  MAX_CANDIDATES_FOR_COMBINED_LIST=$MAX_CANDIDATES_FOR_COMBINED_LIST_IF_MOST_ARE_KNOWN
- else
-  MAX_CANDIDATES_FOR_COMBINED_LIST=$MAX_CANDIDATES_FOR_COMBINED_LIST_DEFAULT
- fi
- if { [ $NUMBER_OF_CANDIDATE_TRANSIENTS -lt $MAX_CANDIDATES_FOR_COMBINED_LIST ] && [ $NUMBER_OF_UNIDENTIFIED_CANDIDATES -lt $MAX_UNIDENTIFIED_CANDIDATES_FOR_COMBINED_LIST ]; } || [ "$IS_GALACTIC_CENTER_CANDIDATE_LIMIT_EXEMPT_FIELD" = "yes" ]; then
+ if nmw_summary_candidates_allowed "$INPUT_DIR/index.html" ;then
   # Copy the body of the individual-field report - everything between the
   # 'Processing fields' and 'Processing complete!' markers - into the combined
   # report. This used to be done with 'grep -A100000 | grep -B100000', which
