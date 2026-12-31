@@ -39,7 +39,8 @@ def serve(root, db, web, raw):
     if len(raw) > 2048:
         return respond({'error': 'Query too long'}, status='400 Bad Request')
     try:
-        params = parse_qs(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=12)
+        # Python 3.9 and 3.10 reject an empty query under strict parsing.
+        params = parse_qs(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=12) if raw else {}
         requested = params.pop('release', None)
         if requested is not None and requested != [version]:
             return respond({'error': 'Release changed. Reload the page.'}, status='409 Conflict')

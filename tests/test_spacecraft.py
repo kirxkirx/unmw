@@ -285,6 +285,7 @@ def test_cgi_access_and_release_pinning(state,tmp_path):
     config('yes','no')
     for q in ['',img,data,entry]:
         request(q,404)
+    request('sources',400)  # Nonempty queries still require name=value.
     assert TARGET in json.loads(request('sources=1'))['sources']
     query=f'site=TTU&jd={START}&jd={START+1}'
     result=json.loads(request(query))
