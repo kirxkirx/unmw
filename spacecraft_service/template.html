@@ -74,7 +74,7 @@ details p{max-width:64em;line-height:1.55}
 #method h3{margin-top:10px}
 
 #ledger>.row{margin-bottom:14px}
-#objects{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr));gap:30px 44px}
+#objects{display:grid;grid-template-columns:minmax(0,1fr);gap:30px}
 .obj{border-top:3px solid var(--red);padding:12px 0 0;min-width:0;scroll-margin-top:12px}
 .obj .row{margin:0 0 8px;flex-wrap:nowrap;align-items:baseline}
 .obj h3{font-size:24px;letter-spacing:-.3px}
@@ -262,7 +262,7 @@ kbd{font-family:var(--mono);font-size:12px;border:1px solid #c4c8cc;padding:0 4p
 <div id="frames" role="group" aria-label="Frames of this pair"></div>
 </div>
 <div id="measures"></div>
-<p class="small" id="insp-help">An upright cross marks the first measurement and a diagonal cross marks the second. Both marks appear on the reference images. Each image has its own contrast stretch. Use the reported magnitudes to compare brightness. <kbd>1</kbd> to <kbd>4</kbd> select a frame, <kbd>B</kbd> blinks between the last two selected frames, <kbd>M</kbd> toggles markers, left and right arrows change the pair.</p>
+<p class="small" id="insp-help">An upright cross marks the first measurement and a diagonal cross marks the second. Both marks appear on the reference images. Each image has its own contrast stretch. Use the reported magnitudes to compare brightness. Press <kbd>B</kbd> to blink the two discovery images. Use <kbd>1</kbd> to <kbd>4</kbd> to select other frames. Blinking then alternates between the last two selected frames. <kbd>M</kbd> toggles markers. Left and right arrows change the pair.</p>
 </dialog>
 <script>
 const db=__SNAPSHOT__;

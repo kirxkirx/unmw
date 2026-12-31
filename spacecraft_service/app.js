@@ -285,7 +285,7 @@ function facts(frame,science) {
   }
   return out.join(" / ");
 }
-const view={obj:null,index:0,pair:null,frame:0,other:2};
+let view;
 const loaded=new Map();
 // These buttons stay in place between pairs, so they keep the keyboard focus.
 const picks=slots.map((_,k)=>{
@@ -374,7 +374,7 @@ function toggleMarks() {
   el("inspector").classList.toggle("nomarks",!el("marks").checked);
 }
 function inspect(obj,from) {
-  Object.assign(view,{obj,index:obj.pairs.count-1,frame:0,other:2});
+  view={obj,index:obj.pairs.count-1,pair:null,frame:0,other:1};
   el("insp-title").textContent=obj.name+" image check";
   load();
   openDialog(el("inspector"),from);

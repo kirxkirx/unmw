@@ -124,6 +124,10 @@ async function repeatable(t,html) {
   };
   await page.goto(address);
   await t.answered();
+  const panels=page.locator("#objects .obj");
+  assert.equal(await panels.count(),data.objects.length);
+  assert.ok(await panels.evaluateAll(items=>items.every(item=>item.clientWidth===item.parentElement.clientWidth)),
+    "Each spacecraft should occupy a full row on desktop");
 
   // Start with two thumbnails per spacecraft and nothing else from the pairs.
   await page.locator(".obj").last().scrollIntoViewIfNeeded();
@@ -185,6 +189,12 @@ async function repeatable(t,html) {
   assert.equal(await page.getAttribute("#pair-next","aria-disabled"),"true");
   assert.deepEqual(await page.locator("#measures pre").allTextContents(),["RECORD 4-0","RECORD 4-1"]);
   assert.equal(await page.locator("#stage .frame:visible").count(),1);
+  assert.match(await t.text("stage-cap"),/^Discovery 1/);
+  assert.equal(await t.text("blink"),"Blink to Discovery 2");
+  await page.click("#blink");
+  assert.match(await t.text("stage-cap"),/^Discovery 2/);
+  await page.keyboard.press("b");
+  assert.match(await t.text("stage-cap"),/^Discovery 1/);
   await page.keyboard.press("3");
   assert.match(await t.text("stage-cap"),/^Reference 1/);
   await page.keyboard.press("b");
@@ -267,8 +277,9 @@ async function repeatable(t,html) {
   // Nothing is cut off on a narrow screen.
   await page.setViewportSize({width:390,height:800});
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth),"The page is too wide");
-  await page.click(alpha+" .inspect");
+  await page.click(alpha+" .thumbs");
   await shown(4);
+  assert.equal(await t.text("blink"),"Blink to Discovery 2");
   assert.ok(await page.evaluate(()=>el("inspector").scrollWidth<=el("inspector").clientWidth),"The inspector is too wide");
 }
 
