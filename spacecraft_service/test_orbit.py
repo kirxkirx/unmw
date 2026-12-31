@@ -1,5 +1,6 @@
 """Offline numerical checks. See README.md for the optional frozen fit."""
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import os
@@ -63,9 +64,11 @@ class OrbitTest(unittest.TestCase):
             with closing(ledger.database(root)) as db:
                 objects, sites, _, gallery, _ = publication.inputs(db)
             self.assertEqual([len(gallery[obj['cospar']]) for obj in objects], [13, 11])
-            manage.main(['--state', tmp, 'fit', '--date', '2026-12-31',
-                         '--kernel', str(base/'bootstrap/de440s.bsp'), '--library', str(base/'gravity.so')])
+            with redirect_stdout(StringIO()) as output:
+                manage.main(['--state', tmp, 'fit', '--date', '2026-12-31',
+                             '--kernel', str(base/'bootstrap/de440s.bsp'), '--library', str(base/'gravity.so')])
             version = (root/'last-build').read_text().strip()
+            self.assertEqual(output.getvalue().splitlines()[-1], './spacecraft_admin.sh promote '+version)
             with closing(open_release(root/'releases'/version)[1]) as conn:
                 self.check_release(metadata(conn), sites, objects[1]['state'], base)
 

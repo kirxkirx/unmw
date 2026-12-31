@@ -6,7 +6,7 @@ VaST can query it from multiple hosts. Only the designated measurement
 host needs the local survey archive, astronomy packages and private ledger.
 
 **For an existing installation**, follow the [maintenance guide](OPERATIONS.md)
-for shell setup, routine orbit updates, page refreshes, release checks,
+for routine orbit updates, page refreshes, release checks,
 daily recovery and rollback. It uses the paths in your `local_config.sh`.
 
 ## Install on the measurement host
@@ -52,23 +52,23 @@ relying on extrapolations. Recompile gravity.so after changes to gravity.c.
 
 ## Build and review
 
-From the same checkout and shell define a convenience function.
+Set `UNMW_SPACECRAFT_STATE` and `UNMW_SPACECRAFT_PYTHON` in
+`local_config.sh` to the paths used for installation above. The launcher
+finds the kernel and library under the state directory. Set
+`UNMW_SPACECRAFT_WEB=yes` if you want the page included. You can keep
+the API and measurement worker disabled until publication.
 
 ```sh
-spacecraft_admin() { "$py" -m spacecraft_service.manage --state "$base" "$@"; }
-spacecraft_admin fit --kernel "$base/bootstrap/de440s.bsp" --library "$base/gravity.so" --web
+./spacecraft_admin.sh fit
 ```
 
-The date defaults to today in UTC. Omit `--web` for an API-only release
-without a page, images or MPC files. Reserve `--date YYYY-MM-DD` for an
-intentional historical build. Record the printed release identifier.
-Review the fit residuals by station and visit, changes from earlier
-predictions, source links and measured pairs before promotion.
-For inspection point a separate local CGI configuration at
-`$base/releases/ID`. A new fit does not change
-the public prediction until explicitly promoted.
+The date defaults to today in UTC. Use `--date YYYY-MM-DD` for an
+intentional historical build. The fit includes the observations currently
+in the ledger, even observations later than that date. Review the summary
+before running the publication command printed at the end. The candidate
+can also be inspected with a private CGI pointed at `$base/releases/ID`.
 
-Use `spacecraft_admin review ID` for the private diagnostics. The fit
+Use `./spacecraft_admin.sh review ID` for the private diagnostics. The fit
 summaries give median and maximum radial residuals in arcseconds. The
 external-only fit evaluated on the survey points is a consistency check.
 Prior information and guided searches may still link the two sets.
@@ -97,13 +97,13 @@ adds this separation to the other allowances. It does not change the
 worker's fixed association gates. Failed trials are flagged for review.
 
 ```sh
-spacecraft_admin promote ID
+./spacecraft_admin.sh promote ID
 ```
 
 Replace ID with the printed identifier. This sets `$base/current`
 atomically. A new measurement during review invalidates promotion. Refit
 and review the changed data. To revert to a known previous version use
-`spacecraft_admin rollback PREVIOUS_ID`. Old versions remain available
+`./spacecraft_admin.sh rollback PREVIOUS_ID`. Old versions remain available
 on disk. Remove superseded test releases only when no active request or
 rollback depends on them. Never purge the corresponding ledger or stamps.
 
@@ -118,13 +118,15 @@ Test the endpoint with a representative epoch in range before setting
 `VAST_SPACECRAFT_URL` on each VaST client. No API key is needed.
 Give each client a writable persistent VAST_SPACECRAFT_STATE path for
 suspensions. The default is ../spacecraft_service_state.json relative to
-the VaST working directory. When configured, VaST takes both Spektr
-positions exclusively from this service. It logs missing predictions.
+the VaST working directory. When configured, VaST checks every
+spacecraft returned by this service. It learns the target list from the
+response across all requested epochs. Spektr-R and Spektr-RG have extra
+identity checks. A missing service prediction is logged.
 With the URL unset, standalone VaST still queries Project Pluto for
 Spektr-RG. JPL Horizons remains independent. Replace the example URL below with
 your public CGI URL. The sample epochs are from
 2026-12-28. For a recent release, use a JD inside its current coverage
-or follow the [live API checks](OPERATIONS.md#5-verify-the-public-api-web-page-and-vast).
+or follow the [live API checks](OPERATIONS.md#verify-the-public-api-web-page-and-vast).
 
 ```sh
 url=https://example.org/cgi-bin/unmw/spacecraft.py
@@ -267,17 +269,16 @@ The browser loads only the newest thumbnails
 until a pair is opened. Each earlier or later pair comes from an indexed
 read in the same release. Release changes require a page reload.
 
-Run scheduled commands from the UNMW checkout with the configured Python,
-absolute paths and private logs. The following examples assume the shell
-function above. They illustrate the cadence. No cron jobs are installed.
+See [daily recovery](OPERATIONS.md#daily-recovery) for cron setup.
+No jobs are installed automatically.
 
 ```sh
 # Daily. Advance the private search independently of network access.
-spacecraft_admin recover --kernel "$base/bootstrap/de440s.bsp" --library "$base/gravity.so"
+./spacecraft_admin.sh recover
 # Optional. Download optical leads for review.
-spacecraft_admin poll
-# Build for review. Omit --if-needed after code or page changes.
-spacecraft_admin fit --if-needed --kernel "$base/bootstrap/de440s.bsp" --library "$base/gravity.so" --web
+./spacecraft_admin.sh poll
+# After new observations or page changes. Review before publication.
+./spacecraft_admin.sh fit
 ```
 
 Use `report COSPAR ALIAS PATH SHA256` for an optical report after checking
@@ -295,7 +296,7 @@ Check the station, clock, camera offsets and predicted motion first.
 Keep both positions of each accepted pair. The fit can downweight a whole
 night when a single smooth orbit cannot accommodate the latest visit.
 To withhold unreliable public predictions use
-`spacecraft_admin policy 2019-040A --suspended yes` followed by a reviewed
+`./spacecraft_admin.sh policy 2019-040A --suspended yes` followed by a reviewed
 build and promotion. Policy changes only affect subsequent builds.
 
 If there is no new optical state, try a velocity change at an assumed
@@ -304,9 +305,9 @@ the following trial uses midnight on Dec 8, approximately halfway through.
 This is an example assumption, not a measured burn time.
 
 ```sh
-spacecraft_admin policy 2019-040A --impulse-utc 2026-12-08
-spacecraft_admin fit --date 2026-12-30 --kernel "$base/bootstrap/de440s.bsp" --library "$base/gravity.so" --web
-spacecraft_admin review "$(cat "$base/last-build")"
+./spacecraft_admin.sh policy 2019-040A --impulse-utc 2026-12-08
+./spacecraft_admin.sh fit --date 2026-12-30
+./spacecraft_admin.sh review ID
 ```
 
 The fitter keeps position continuous and solves jointly for the initial
@@ -343,14 +344,14 @@ with `--suspended no`, a new fit and manual promotion.
 
 Fresh installations search for Spektr-RG for 60 days beyond its four-day
 nominal forecast. To set the same limit on an existing ledger, run
-`spacecraft_admin policy 2019-040A --recovery-days 60` and rebuild.
+`./spacecraft_admin.sh policy 2019-040A --recovery-days 60` and rebuild.
 The private search uses a 300 arcsec radius after the nominal forecast
 or during suspension and 45 arcsec otherwise. These settings are independent
 of the public date range.
 
 For seasonal Spektr-R recovery the private rolling table uses the last
 approved trajectory beyond the public warning interval. Its wider search
-checks the same two-exposure constraints. Re-run recover after promotion.
+checks the same two-exposure constraints. Publication refreshes the private table.
 The pressure model is an effective spin average. A large change in attitude,
 solar pressure or a close lunar passage can exceed the search region.
 No automatic change of the public arc or association threshold follows a miss.

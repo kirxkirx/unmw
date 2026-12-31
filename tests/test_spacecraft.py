@@ -238,6 +238,48 @@ def public(state,count):
     return version
 
 
+def test_admin_from_fresh_shell(state, tmp_path):
+    checkout = tmp_path/'test checkout'
+    checkout.mkdir()
+    script = checkout/'spacecraft_admin.sh'
+    shutil.copy2(HERE/'spacecraft_admin.sh', script)
+    (checkout/'spacecraft_service').symlink_to(HERE/'spacecraft_service')
+    config = checkout/'local_config.sh'
+    config.write_text(f'UNMW_SPACECRAFT_STATE="{state}"\nUNMW_SPACECRAFT_PYTHON="{sys.executable}"\n')
+
+    def run(*args, **env):
+        return subprocess.run(['bash', script, *args], cwd=tmp_path, text=True,
+                              env=dict(PATH=os.environ['PATH'], PYTHONDONTWRITEBYTECODE='1', **env),
+                              capture_output=True, timeout=15)
+
+    assert run('status', REQUEST_METHOD='GET').returncode != 0
+    assert 'No active release' in run('status').stdout
+    old = public(state, 1)
+    output = run('status').stdout
+    assert old in output and 'Pending ledger changes 0' in output
+    assert 'Spektr-R' in output and './spacecraft_admin.sh recover' in output
+    assert json.loads(run('review',old).stdout)[0]['name']=='Spektr-R'
+    candidate = build(state)
+    (state/'last-build').write_text(candidate+'\n')
+    assert run('promote').returncode != 0
+    assert (state/'current').resolve().name == old
+    with closing(ledger.database(state)) as db, db:
+        ledger.update(db,'targets',ledger.read(db,'targets'))
+    assert 'Pending ledger changes 1' in run('status').stdout
+    stale = run('promote',candidate)
+    assert stale.returncode != 0 and 'Ledger changed during review' in stale.stderr
+    assert (state/'current').resolve().name == old
+    # This test tree has no integration kernel. Failure to refresh the
+    # private table must not conceal a successful switch of the public one.
+    fresh = build(state)
+    result = run('promote',fresh)
+    assert result.returncode != 0 and f'Release {fresh} is active' in result.stderr
+    assert 'retry ./spacecraft_admin.sh recover' in result.stderr
+    assert (state/'current').resolve().name == fresh
+    assert f'Previous release {old}' in result.stdout
+    assert (state/'promotions.log').read_text().splitlines()[0].endswith(f'promote {old} -> {fresh}')
+
+
 def test_forecast_outlives_private_search(state):
     public(state,1)
     with closing(open_release(state/'current')[1]) as conn:

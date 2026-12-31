@@ -37,6 +37,46 @@ def review(root, version):
         print(json.dumps([{k:o.get(k) for k in fields} for o in bundle['objects']], indent=2))
 
 
+def coverage(bundle):
+    def day(jd):
+        return datetime.fromtimestamp((jd-2440587.5)*86400, timezone.utc).date()
+
+    return f"{day(bundle['start'])} through {day(bundle['table_end']-1/86400)} UTC"
+
+
+def summary(bundle):
+    print('Release', bundle['release'], '(web and API)' if bundle['web'] else '(API only)')
+    print('Table covers', coverage(bundle))
+    for obj in bundle['objects']:
+        name = obj['name'] + (' (SUSPENDED)' if obj.get('suspended') else '')
+        print(name, 'last observation', obj['latest'])
+        for source, key in [('TTU', 'ttu_fit_as'), ('public', 'public_fit_as')]:
+            if obj.get(key):
+                median, worst = obj[key]
+                print(f"  {source:6} {obj['inputs'][source]:4} positions"
+                      f"    Residuals in arcsec   median {median:.2f}   max {worst:.2f}")
+        for flag in obj.get('diagnostics', {}).get('review', []):
+            print('  *', flag)
+
+
+def status(root):
+    if not (root/'current').exists():
+        print('No active release.')
+        return
+    with closing(open_release(root/'current')[1]) as db:
+        current = metadata(db)
+    summary(current)
+    with closing(ledger.database(root)) as db:
+        print('Pending ledger changes', ledger.revision(db) - current['revision'])
+    if (root/'recovery/release.sqlite').is_file():
+        with closing(open_release(root/'recovery')[1]) as db:
+            private = metadata(db)
+        print('Private recovery', private['release'], coverage(private))
+        if private['release'] == current['release']:
+            return
+    print('Refresh private recovery with ./spacecraft_admin.sh recover')
+
+
 def fit(root, args):
     from . import orbit
     with closing(ledger.database(root)) as db:
@@ -66,12 +106,14 @@ def fit(root, args):
     bundle['table_end'] = end
     for obj in bundle['objects']:
         obj['provenance']['dynamics'] = obj['dynamics']
-        print(obj['name'],obj['inputs'],'latest',obj['latest'],'TTU residuals',obj.get('ttu_fit_as'),
-              'external residuals',obj.get('public_fit_as'), 'review',obj['diagnostics']['review'])
     version = publication.write(root,bundle,files,gallery,revision,args.web)
     (root/'last-build.tmp').write_text(version+'\n')
     (root/'last-build.tmp').replace(root/'last-build')
-    print('Review release',version)
+    summary(bundle)
+    if (root/'current').is_symlink():
+        print('Current release', (root/'current').resolve().name)
+    print('Active release unchanged. To publish this fit after review, run')
+    print('./spacecraft_admin.sh promote', version)
 
 
 def recover(root,args):
@@ -89,6 +131,7 @@ def recover(root,args):
         with closing(open_release(search)[1]) as check:
             previous = metadata(check)
             if previous['release']==old['release'] and previous['start']==start:
+                print('Private search table already current for', args.date, old['release'])
                 return
     for obj in old['objects']:
         obj.update(active='prior' in obj['provenance'],records=[],propagate_only=True,
@@ -101,6 +144,26 @@ def recover(root,args):
             publication.trajectory(out,table)
         os.replace(path,search/'release.sqlite')
     print('Private search table updated from',old['release'])
+
+
+def publish(root, args):
+    previous = (root/'current').resolve().name if (root/'current').is_symlink() else None
+    publication.promote(root, args.version, args.command=='rollback')
+    print('Active release', args.version)
+    if previous:
+        print('Previous release', previous)
+    try:
+        with (root/'promotions.log').open('a') as log:
+            stamp = datetime.now(timezone.utc).isoformat(timespec='seconds')
+            print(stamp, args.command, previous or '-', '->', args.version, file=log)
+    except OSError as error:
+        print('Could not record the release change:', error, file=sys.stderr)
+    if args.recover:
+        try:
+            recover(root, args)
+        except Exception as error:
+            raise RuntimeError(f'Release {args.version} is active. Fix the error and retry '
+                               f'./spacecraft_admin.sh recover. {error}') from error
 
 
 def check_arc_change(db, code):
@@ -164,21 +227,23 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state',type=Path,required=True,help='Private persistent directory')
     commands = parser.add_subparsers(dest='command',required=True)
+    commands.add_parser('status', help='Show the active fit and pending ledger changes')
     start = commands.add_parser('init',help='Import reviewed study from its data directory')
     start.add_argument('data',type=Path)
     build = commands.add_parser('fit',help='Build a new release without publishing it')
-    build.add_argument('--kernel',required=True,type=Path)
-    build.add_argument('--library',required=True,type=Path)
-    build.add_argument('--date',default=datetime.now(timezone.utc).date().isoformat(),
-                       help='UTC YYYY-MM-DD (default today)')
     build.add_argument('--web',action='store_true',help='Include page, images and MPC files')
     build.add_argument('--if-needed',action='store_true',help='Coalesce builds of unchanged inputs')
-    for command in ('review','promote','rollback'):
-        commands.add_parser(command).add_argument('version')
+    commands.add_parser('review').add_argument('version')
+    for command in ('promote','rollback'):
+        switch = commands.add_parser(command)
+        switch.add_argument('version')
+        switch.add_argument('--recover', action='store_true', help='Refresh the private search table')
     recovery = commands.add_parser('recover',help='Propagate the approved orbit for private searches only')
-    recovery.add_argument('--date',default=datetime.now(timezone.utc).date().isoformat())
-    recovery.add_argument('--kernel',required=True,type=Path)
-    recovery.add_argument('--library',required=True,type=Path)
+    today = datetime.now(timezone.utc).date().isoformat()
+    for action in (build, recovery):
+        action.add_argument('--date', default=today, help='UTC YYYY-MM-DD (default today)')
+        action.add_argument('--kernel', type=Path, help='Default STATE/bootstrap/de440s.bsp')
+        action.add_argument('--library', type=Path, help='Default STATE/gravity.so')
     commands.add_parser('poll',help='Cache optical leads for review')
     for command in ('report','optical-state'):
         imp = commands.add_parser(command,help='Import an independently reviewed Project Pluto product')
@@ -199,19 +264,25 @@ def main(argv=None):
     burns.add_argument('--clear-impulses', action='store_true', help='Return to a continuous fit')
     args = parser.parse_args(argv)
     root = args.state.resolve()
+    if args.command in ('fit', 'recover', 'promote', 'rollback'):
+        args.date = getattr(args, 'date', today)
+        args.kernel = getattr(args, 'kernel', None) or root/'bootstrap/de440s.bsp'
+        args.library = getattr(args, 'library', None) or root/'gravity.so'
     if args.command=='init':
         bootstrap.bootstrap(root,args.data)
         return
+    if args.command=='review':
+        return review(root,args.version)
+    if args.command=='status':
+        return status(root)
     with (root/'admin.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         if args.command=='fit':
             fit(root,args)
         elif args.command=='recover':
             recover(root,args)
-        elif args.command=='review':
-            review(root,args.version)
         elif args.command in ('promote','rollback'):
-            publication.promote(root,args.version,args.command=='rollback')
+            publish(root,args)
         elif args.command=='poll':
             from . import sources
             sources.poll(root/'imports',datetime.now(timezone.utc).year)
@@ -247,4 +318,7 @@ def main(argv=None):
 
 
 if __name__=='__main__':
-    main()
+    try:
+        main()
+    except (ValueError, RuntimeError, OSError, sqlite3.Error) as error:
+        sys.exit(f'Spacecraft administration failed: {error}')

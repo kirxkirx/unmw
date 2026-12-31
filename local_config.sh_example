@@ -35,7 +35,8 @@ export URL_OF_DATA_PROCESSING_ROOT="http://scan.sai.msu.ru/unmw/uploads"
 
 # Selected distant spacecraft. All switches default off. Each host may
 # enable the VaST identification query independently of serving or measuring.
-# When set, VaST uses only this CGI for Spektr-R and Spektr-RG.
+# VaST checks all targets returned by this CGI and keeps Horizons independent.
+# Leave the URL unset for standalone VaST with Project Pluto for Spektr-RG.
 #export VAST_SPACECRAFT_URL="https://example.org/cgi-bin/unmw/spacecraft.py"
 # Optional persistent client file for suspended orbits.
 # Use a writable parent directory on each reader, outside the document root.
@@ -53,7 +54,7 @@ export URL_OF_DATA_PROCESSING_ROOT="http://scan.sai.msu.ru/unmw/uploads"
 # private state and the initial release outside the web roots before enabling
 # MEASURE. Keep STATE on persistent storage separate from the FITS archive.
 # The worker needs the same RELEASE setting even with the API disabled.
-# Orbit publication is a separate offline step.
+# Run ./spacecraft_admin.sh fit to prepare an orbit update for review.
 #export UNMW_SPACECRAFT_MEASURE=yes
 #export UNMW_SPACECRAFT_STATE="/var/lib/unmw/spacecraft"
 #export UNMW_SPACECRAFT_PYTHON="/var/www/spacecraft-venv/bin/python3"
