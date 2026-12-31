@@ -68,6 +68,19 @@ class FormatTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 orbit.decode(station, text)
 
+    def test_trail_covariance_is_local_to_the_matching_measurement(self):
+        records = [record(name, EPOCH_JD+day, .5, .2)
+                   for day, name in enumerate(('TTU','TTU','Z01'))]
+        epoch = orbit.Time(EPOCH, scale='tt')
+        extra = np.array([[4.,1.],[1.,2.]])
+        errors = {records[0][1]: extra, records[2][1]: extra}
+        raw = orbit.Observations(records, SITES, epoch)
+        fitted = orbit.Observations(records, SITES, epoch, errors)
+        np.testing.assert_array_equal(fitted.position_cov[0], raw.position_cov[0]+extra)
+        np.testing.assert_array_equal(fitted.position_cov[1:], raw.position_cov[1:])
+        np.testing.assert_array_equal(fitted.clock, raw.clock)
+        self.assertEqual(fitted.clock[0], 1.)
+
     def test_offsets_grow_with_separation(self):
         frame = orbit.tangent(np.zeros(2), np.zeros(2))
         angle = np.radians([1/3600, 170])
@@ -157,7 +170,8 @@ class FitTest(unittest.TestCase):
 
     def test_drifter(self):
         seed = DRIFTER + [8, -5, 6, 2e-5, -1e-5, 3e-5, -.001]
-        table, obj = self.run_build(seed, self.observe(DRIFTER, NIGHTS))
+        records = self.observe(DRIFTER, NIGHTS)
+        table, obj = self.run_build(seed, records, trail_errors={records[0][1]: [[2.,0.],[0.,0.]]})
         self.assertEqual(np.shape(table['samples']), (5*480 + 1 + 2*orbit.PAD, 15))
         self.assertLess(self.error(table, DRIFTER), 5)
         self.assertEqual(obj['dynamics']['pressure_parameter'], 'fitted')
@@ -165,7 +179,7 @@ class FitTest(unittest.TestCase):
         self.assertEqual(obj['inputs'], {'TTU': 32, 'public': 64})
         self.assertEqual(len(obj['survey_nights']), len(NIGHTS))
         self.assertEqual(obj['note'], 'kept')
-        self.assertFalse({'records', 'active'} & set(obj))
+        self.assertFalse({'records', 'active', 'trail_errors'} & set(obj))
         self.assertTrue(obj['diagnostics']['promotable'], obj['diagnostics']['review'])
         self.assertFalse(obj['uncertainty']['calibrated'])
         self.assertEqual(np.shape(obj['uncertainty']['covariance']), (7, 7))

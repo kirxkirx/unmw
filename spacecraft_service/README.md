@@ -151,11 +151,43 @@ pointing shift. Install report_helpers.sh with both shell scripts. The
 ordinary spacecraft identification of transient candidates during report
 generation is independent of this measurement step.
 
+The worker and VaST's standalone Spektr-R recorder use
+`util/correct_qhy600_timestamps.py` from the matching VaST checkout.
+Both start from the original FITS header. For eligible TTU QHY600M
+long-mode exposures they forecast first at the center row and then at
+the predicted row. After fitting the source they recompute the forecast
+at the measured one-based detector row Y. The UTC midpoint is
+
+    DATE-OBS + EXPTIME/2 + (0.98 + 0.000085 * (Y - 3194.5)) seconds
+
+The displacement check, discovery previews and MPC V/v records all use
+this midpoint. The fitter reads the rounded MPC date. Other exposures
+keep their nominal times. The private `measure.log` records whether the
+correction was applied or skipped. The ledger keeps the original camera
+and nominal millisecond UTC keys. Explicitly remeasuring a pair replaces
+its measurements under the same ID. Existing pairs stay unchanged until
+remeasured. Raw timing fields and detector rows stay private.
+
 For the cloud test the worker prefers the reference from the discovery
 camera, since Q2 can miss stars seen by Q1. If neither matches it uses the
 first reference. The same selection applies to all monitored spacecraft.
 
-* Measure a peak in each exposure. Require unrounded S/N >= 3.5 in each
+* Through 3 predicted pixels of motion, use the point or short-trail
+  fit at local peaks. For longer paths up to 80 pixels, search the same
+  bounded field for a unique trail and fit both ends, the local sky and
+  a linear brightness gradient. When only the brightness contrast hits
+  its bound, retry with a linear gradient in log brightness, keeping
+  the same contrast bound. Require resolved ends with support from the
+  pixels on both sides. Reject missing ends, saturation, detector defects
+  and paths whose predicted midpoint misses the chord midpoint by more
+  than 0.25 pixel.
+* Report one position for each resolved trail at the mean of its two
+  measured endpoints. The corresponding UTC is the mean of the opening
+  and closing epochs at their respective rows. For this linear timing
+  correction that is the corrected midpoint at the mean row. Require
+  the length and direction to agree with the motion between exposures,
+  accounting for each effective duration and the change in forecast rate.
+* Require unrounded S/N >= 3.5 in each exposure
   and a sum of the two S/N values divided by sqrt(2) >= 5.
 * When either S/N is below 5, both fitted positions must be within 6 arcsec
   of their respective forecasts. Both must reach 5 to use the full
@@ -167,9 +199,27 @@ first reference. The same selection applies to all monitored spacecraft.
 * Keep the detector masks, bright-star and blend tests. Reject a Gaia DR2
   source through G = 19 within one pixel of either measurement. Require
   both positions to be clear of detected sources in both references.
+  Apply the same checks to both measured ends of a resolved trail.
+  The fitter masks catalog stars in the interior and requires sufficient
+  unmasked signal. The bright-star exclusion disks cover the entire path.
 * At each fixed sky position, measure a stationary profile in each reference.
   Reject if the two signed S/N values at that position sum to at least
   2.5 times sqrt(2). Test the two positions separately.
+
+For resolved trails the pair test and orbit fit use the covariance of
+the fitted midpoint, retaining the 1.5 arcsec floor in each direction.
+Both keep the one-second clock uncertainty along the motion. Endpoint
+coordinates and fit diagnostics remain in the private ledger.
+
+The 80 pixel search window covers the fastest predicted Spektr-R track
+in the 2027 visibility simulation with some margin. For a 20 s exposure
+at 5.9 arcsec/pixel the maximum was about 74 pixels, requiring altitude
+at least 15 degrees, Sun at least 12 degrees below the horizon,
+declination above -39 degrees and a sunlit spacecraft. Faster passes,
+different orbits and longer exposures can exceed this window. Review
+the cutout size, Gaia coverage, preview scale and ledger validation
+together before extending it. The physical timing correction applies
+independently of trail length.
 
 Only a unique passing pair enters the ledger. Save both MPC measurements
 and four previews together. The same orbit and publication rules apply
@@ -180,7 +230,10 @@ There is no queue of isolated detections.
 
 The private ledger and stamps do not depend on the continued existence
 of any FITS file. The images are resampled onto a common sky grid with
-north up and east left. Each
+north up and east left. The grid covers both complete trails, with marks
+at the reported midpoints. For fast pairs the grid scale can increase
+from 5.9 to 23.6 arcsec per grid pixel, keeping the WebP side at or below
+394 display pixels. The gallery reports the actual field width. Each
 has an independent contrast stretch. Use the measured magnitude for
 brightness comparisons. The worker and initial import encode each cutout
 once as lossless WebP. Both require Pillow with WebP support.

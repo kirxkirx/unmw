@@ -25,7 +25,7 @@ MARGIN = 8  # grid pixels kept between a measured position and the edge
 ZOOM = 2  # two display samples per detector pixel
 
 
-def _grid(ra, dec):
+def _grid(ra, dec, ends):
     """Return the stamp side, both marks and the RA, Dec of every display pixel."""
     first, second = SkyCoord(ra, dec, unit="deg")
     center = first.directional_offset_by(
@@ -38,16 +38,27 @@ def _grid(ra, dec):
     plane.wcs.cdelt = [-SCALE / 3600, SCALE / 3600]
     plane.wcs.crpix = [0, 0]
 
-    offsets = np.array(plane.wcs_world2pix(ra, dec, 1))  # west, north
+    # Size using both ends, but mark only the two reported midpoints.
+    points = np.column_stack([ra, dec])
+    if ends:
+        points = np.vstack((points, ends))
+    offsets = plane.wcs_world2pix(points, 1).T  # west, north
+    scale = SCALE
+    if ends and np.abs(offsets).max() + MARGIN > 2 * SIDE:
+        # Bound the stored image size even for rapid inter-frame motion.
+        factor = min(4, math.ceil(np.abs(offsets).max()/(2 * SIDE - MARGIN)))
+        scale *= factor
+        plane.wcs.cdelt = [-scale / 3600, scale / 3600]
+        offsets /= factor
     reach = np.abs(offsets).max() + MARGIN
     if not reach <= 2 * SIDE:  # also refuses NaN
         raise ValueError("the measured positions are too far apart")
     side = max(SIDE, 2 * math.ceil(reach) + 1)
-    marks = np.round(0.5 + offsets.T * [1, -1] / side, 5).tolist()
+    marks = np.round(0.5 + offsets.T[:2] * [1, -1] / side, 5).tolist()
 
     steps = (np.arange(side * ZOOM) + 0.5) / ZOOM - side / 2  # pixel centers
     west, south = np.meshgrid(steps, steps)
-    return side, marks, plane.wcs_pix2world(west, -south, 1)
+    return side, scale, marks, plane.wcs_pix2world(west, -south, 1)
 
 
 def _render(frame, ra, dec):
@@ -105,7 +116,7 @@ def make_preview(pair):
     snr, mag, mpc) and two references (path, utc).  Any frame may have a shift
     [dx, dy] in raw image pixels to add to its zero-based WCS position.
 
-    entry is the public description.  Its side counts grid pixels of scale
+    entry is the ledger description.  Its side counts grid pixels of scale
     arcsec, and marks are the two measured positions as fractions of the stamp
     from the top left corner.  images maps each src name to its image bytes.
 
@@ -123,13 +134,14 @@ def make_preview(pair):
     measured = np.array([[f[key] for key in keys] for f in science], dtype=float)
     if not np.isfinite(measured).all():
         raise ValueError("a measured position, SNR or magnitude is not a number")
-    side, marks, (ra, dec) = _grid(*measured[:, :2].T)
+    ends = [p for frame in science for p in frame.get("trail", {}).get("endpoints_deg", [])]
+    side, scale, marks, (ra, dec) = _grid(*measured[:, :2].T, ends)
 
     entry = {
         "field": pair["field"],
         "camera": pair["camera"],
         "id": pair["id"],
-        "scale": SCALE,
+        "scale": scale,
         "side": side,
         "science": [],
         "references": [],
@@ -145,12 +157,15 @@ def make_preview(pair):
                 known = isinstance(error, ValueError)
                 reason = error if known else type(error).__name__
                 raise ValueError(f"{name}: {reason}") from error
-            public = {"utc": frame["utc"], "src": name, "marks": marks}
+            item = {"utc": frame["utc"], "src": name, "marks": marks}
             if "camera" in frame:
-                public["camera"] = frame["camera"]
+                item["camera"] = frame["camera"]
             if group == "science":
-                public["snr"] = float(frame["snr"])
-                public["mag"] = float(frame["mag"])
-                public["mpc"] = frame["mpc"]
-            entry[group].append(public)
+                item["snr"] = float(frame["snr"])
+                item["mag"] = float(frame["mag"])
+                item["mpc"] = frame["mpc"]
+                for key in ("timing", "trail"):
+                    if key in frame:
+                        item[key] = frame[key]  # stripped at publication
+            entry[group].append(item)
     return entry, images

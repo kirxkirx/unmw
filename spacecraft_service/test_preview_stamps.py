@@ -16,7 +16,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from PIL import Image
 
-from spacecraft_service.preview_stamps import SCALE, SIDE, ZOOM, make_preview
+from spacecraft_service.preview_stamps import SCALE, SIDE, ZOOM, _grid, make_preview
 
 DEC = 34.0205
 COS = np.cos(np.radians(DEC))
@@ -233,6 +233,22 @@ class PreviewTest(unittest.TestCase):
         )
         self.assertTrue(0 < second[1] < 0.5 < first[1] < 1)
         self.assertLess(near(list(stamps.values())[0], first)[1], 0.2)
+
+    def test_fast_pair_includes_ends_and_marks_only_midpoints(self):
+        # Centers 240 pixels apart, each trail 80 pixels long, crossing RA 0.
+        positions = [((x*GRID/COS) % 360, DEC) for x in (-120,120,-160,-80,80,160)]
+        side, scale, marks, (ra, dec) = _grid(*np.array(positions[:2]).T, positions[2:])
+        self.assertLessEqual(side, 4*SIDE+1)
+        self.assertGreater(scale, SCALE)
+        self.assertEqual(len(marks), 2)
+        for i, (x,y) in enumerate(positions):
+            dist = np.hypot(((ra-x+180)%360-180)*COS, dec-y)*3600/scale
+            row, col = np.unravel_index(dist.argmin(), dist.shape)
+            self.assertLess(dist[row, col], .5)
+            self.assertGreater(min(row,col,side*ZOOM-row,side*ZOOM-col), 6*ZOOM)
+            if i < 2:
+                np.testing.assert_allclose(marks[i], (np.array([col,row])+.5)/(side*ZOOM),
+                                           atol=1/(side*ZOOM))
 
     def test_bad_frames_are_refused_without_naming_paths(self):
         noise = np.random.default_rng(0).normal(1000, 10, (400, 500)).astype(np.float32)

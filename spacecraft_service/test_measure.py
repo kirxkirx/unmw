@@ -9,7 +9,7 @@ from astropy.io import fits
 from astropy.time import Time
 from astropy.wcs import WCS
 
-from spacecraft_service import measure, worker
+from spacecraft_service import ledger, measure, preview_stamps, worker
 
 
 class PairTest(unittest.TestCase):
@@ -80,10 +80,58 @@ class PairTest(unittest.TestCase):
         return dict(ra_deg=ra, dec_deg=dec, east_as_min=speed, north_as_min=0.,
                     jd=Time(f'2026-12-28T09:{minute:02d}:10').jd, search_arcsec=45)
 
-    def run_pair(self):
+    def run_pair(self, predict=None):
         with patch.object(measure.tracker, 'gaia_stars', return_value=self.stars), \
                 patch.object(measure, '_bright', return_value=[]):
-            return measure.detect(self.frames, self.target, self.pred, self.root, self.root, self.root)
+            return measure.detect(self.frames, self.target, self.pred, self.root, self.root,
+                                  self.root, predict=predict)
+
+    def test_forecast_and_measurement_epochs(self):
+        for frame in self.frames['science']:
+            # Put the predicted source at y=200. Registration recovers y=201.
+            fits.setval(frame['path'], 'CRPIX2', value=200.)
+        expected = self.pred
+        start = expected[0]['jd']
+        target = dict(self.target, end=start+1, recovery_days=1, search_arcsec=45)
+        db = dict(objects=[target], start=start, table_end=start+1, sites={'TTU':[]})
+
+        def position(db, jd, site, i):
+            return dict(expected[int((jd-start)*86400 > 30)], speed_as_min=24.)
+
+        with patch.object(measure.tracker, 'eligible', return_value=True), \
+                patch.object(worker, 'position', side_effect=position):
+            _, self.pred = next(worker.forecast(db, 'Test', self.frames['science']))
+            for p, original in zip(self.pred, expected):
+                self.assertEqual(p['nominal_jd'], original['jd'])
+                self.assertAlmostEqual((p['jd']-p['nominal_jd'])*86400,
+                                       .98+.000085*(200-3194.5), delta=.00003)
+            def predict(jd):
+                return worker._prediction(db, target, jd)
+            with patch.object(measure, '_consistent', wraps=measure._consistent) as check:
+                result = self.run_pair(predict)
+            entry, images = preview_stamps.make_preview(dict(result, id=target['cospar']))
+            pair = ledger.prepare(self.root, target['cospar'], entry, images)
+            for f, p in zip(pair['science'], check.call_args.args[1]):
+                t = f['timing']
+                self.assertAlmostEqual(t['detector_y'], 201, delta=.1)
+                offset = .98+.000085*(t['detector_y']-3194.5)
+                delta = (Time(f['utc'])-Time(t['nominal_utc'])).sec
+                self.assertAlmostEqual(delta, offset, delta=.000001)
+                self.assertEqual(p['jd'], Time(f['utc']).jd)
+            # Shift only the final second prediction, inside the position
+            # radius but incompatible with the pair's measured motion.
+            def wrong_motion(jd):
+                p = predict(jd)
+                if (jd-start)*86400 > 30:
+                    p['dec_deg'] += 12/3600
+                return p
+            self.assertIsNone(self.run_pair(wrong_motion))
+            self.pred[0]['nominal_jd'] += 1/86400
+            with self.assertRaisesRegex(ValueError, 'midpoint'):
+                self.run_pair(predict)
+            db['table_end'] = start + .7/86400
+            with self.assertRaises(LookupError):
+                list(worker.forecast(db, 'Test', self.frames['science']))
 
     def test_complete_pair_across_ra_zero(self):
         result = self.run_pair()
@@ -185,9 +233,62 @@ class PairTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.run_pair()
 
-    def test_long_trail(self):
+    def test_point_cannot_pass_as_long_trail(self):
         self.pred[0]['east_as_min'] = 720.  # 40 pixels per exposure
         self.assertIsNone(self.run_pair())
+
+    def test_resolved_pair(self):
+        # Brightness increases toward the closing end. Sample each of
+        # 80 sub-exposures at its midpoint to integrate a 16 by 4 px sweep.
+        self.frames['references'][0] = self.frame(1)
+        for minute, x, y in [(3,224,194), (4,176,206)]:
+            path = self.frame(minute)['path']
+            signal = sum((1+t)*self.psf(x-16*t, y+4*t) for t in (np.arange(80)+.5)/80-.5)
+            with fits.open(path, mode='update', memmap=False) as hdus:
+                hdus[0].data[:] += np.rint(signal*20.).astype('uint16')
+        base = self.pred[0]['jd']
+        def predict(jd):
+            seconds = (jd-base)*86400 - .725
+            point = [[224-.8*seconds, 194+.2*seconds]]
+            ra, dec = self.w.all_pix2world(point, 0)[0]
+            return dict(ra_deg=ra, dec_deg=dec, east_as_min=288., north_as_min=72.,
+                        jd=jd, search_arcsec=45.)
+        self.pred = [dict(predict(p['jd']+.725/86400), nominal_jd=p['jd']) for p in self.pred]
+        with patch.object(measure.tracker, 'eligible', return_value=True):
+            result = self.run_pair(predict)
+        self.assertTrue(measure._consistent(result['science'], self.pred))
+        self.assertTrue(all(len(r['fixed_snr']) == 6 for r in result['references']))
+        entry, images = preview_stamps.make_preview(dict(result, id=self.target['cospar']))
+        pair = ledger.prepare(self.root, self.target['cospar'], entry, images)
+        for i, frame in enumerate(pair['science']):
+            self.assertEqual(len(frame['mpc'].splitlines()), 2)
+            trail = frame['trail']
+            ends = np.array(trail['endpoints_xy'])
+            np.testing.assert_allclose(ends.mean(0), [225-i*48, 195+i*12], atol=.15)
+            np.testing.assert_allclose(ends[1]-ends[0], [-16,4], atol=.25)
+            self.assertAlmostEqual(trail['duration_s'], 20+.000085*(ends[1,1]-ends[0,1]))
+            midpoint = .98 + .000085*(ends[:,1].mean()-3194.5)
+            self.assertAlmostEqual(frame['timing']['offset_s'], midpoint)
+        # Incompatible direction or partial sweep, even though the measured
+        # midpoints alone would still match the forecast.
+        ends = result['science'][0]['trail']['endpoints_deg']
+        ends.reverse()
+        self.assertFalse(measure._consistent(result['science'], self.pred))
+        ends.reverse()
+        ends[1] = np.mean(ends, axis=0).tolist()
+        self.assertFalse(measure._consistent(result['science'], self.pred))
+        # An otherwise clear midpoint must not rescue a contaminated end.
+        with patch.object(measure.tracker, 'eligible', return_value=True):
+            cat = Path(self.frames['references'][0]['catalog'])
+            original = cat.read_text()
+            cat.write_text('1 0 4 233 193 300 10 -7 .02 16\n')
+            self.assertIsNone(self.run_pair(predict))
+            cat.write_text(original)
+            star = self.w.all_pix2world([[232,192]], 0)[0]
+            with patch.object(self, 'stars', np.vstack((self.stars, [*star, 18.5]))):
+                self.assertIsNone(self.run_pair(predict))
+            self.mask('Q1').write_text('225 195\n')
+            self.assertIsNone(self.run_pair(predict))
 
     def test_catalog_cuts(self):
         sky = np.array([0., 0.])

@@ -139,6 +139,30 @@ def checked_frame(frame, target, measured):
     if len(out['marks']) != 2 or any(len(p)!=2 or not all(0 <= a <= 1 for a in p) for p in out['marks']):
         raise ValueError('Marker off stamp')
     if measured:
+        if 'trail' in frame:
+            trail = frame['trail']
+            ends = trail['endpoints_xy']
+            if (len(ends) != 2 or not 3 < math.dist(*ends) <= 80
+                    or any(len(p)!=2 or not all(math.isfinite(v) for v in p) for p in ends)
+                    or not trail['duration_s'] > 0):
+                raise ValueError('Invalid measured trail')
+            if 'timing' in frame and abs((ends[0][1]+ends[1][1])/2-frame['timing']['detector_y']) > 1e-6:
+                raise ValueError('Trail midpoint does not match the timing row')
+            out['trail'] = trail
+        if 'timing' in frame:
+            t = frame['timing']
+            # Validate both the original millisecond key and physical UTC.
+            # N.I.N.A. includes a seventh fractional digit on these cameras.
+            start = datetime.fromisoformat(t['start_utc'].rstrip('Z')[:26]).replace(tzinfo=timezone.utc)
+            if not (0 < t['exposure_s'] < 3600 and 1 <= t['detector_y'] <= 6388
+                    and 0 < t['offset_s'] < 2):
+                raise ValueError('Invalid TTU timing data')
+            mid = start + timedelta(seconds=t['exposure_s']/2)
+            if (mid.isoformat(timespec='milliseconds').replace('+00:00','Z') != t['nominal_utc']
+                    or mid + timedelta(seconds=t['offset_s']) != utc):
+                raise ValueError('Inconsistent TTU timing data')
+            out['timing'] = t
+            out['utc'] = utc.isoformat(timespec='microseconds').replace('+00:00','Z')
         first, second = frame['mpc'].splitlines()
         if (len(first)!=80 or len(second)!=80 or first[:9]!=target or first[14]!='V'
                 or first[77:]!='247' or second[:14]!=first[:14] or second[14]!='v'
@@ -150,6 +174,11 @@ def checked_frame(frame, target, measured):
             raise ValueError('Unusable photometry')
         out.update(mpc=first+'\r\n'+second, mag=frame['mag'], snr=frame['snr'])
     return out
+
+
+def nominal_utc(frame):
+    # Historical and uncorrected exposures already use the nominal midpoint.
+    return frame['timing']['nominal_utc'] if 'timing' in frame else frame['utc']
 
 
 def prepare(directory, target, pair, images):
@@ -166,7 +195,7 @@ def prepare(directory, target, pair, images):
         result[kind] = []
         for frame in pair[kind]:
             item = checked_frame(frame,target,kind=='science')
-            key = (item['utc'],item['camera'])
+            key = (nominal_utc(item),item['camera'])
             if key in seen:
                 raise ValueError('Duplicate exposure')
             seen.add(key)
@@ -178,9 +207,11 @@ def prepare(directory, target, pair, images):
     a,b = result['science']
     if not usable_signal(a['snr'], b['snr']):
         raise ValueError('Insufficient combined discovery signal')
-    if a['utc']>=b['utc'] or a['camera']!=b['camera'] or a['camera']!=pair['camera']:
+    first,second = nominal_utc(a),nominal_utc(b)
+    if (first>=second or datetime.fromisoformat(a['utc'][:-1])>=datetime.fromisoformat(b['utc'][:-1])
+            or a['camera']!=b['camera'] or a['camera']!=pair['camera']):
         raise ValueError('Mismatched discovery exposures')
-    result['id'] = target + '-' + digest(text([a['camera'],a['utc'],b['utc']]).encode())[:16]
+    result['id'] = target + '-' + digest(text([a['camera'],first,second]).encode())[:16]
     return result
 
 
@@ -196,7 +227,7 @@ def ingest(root, db, target, pair, folder):
         images[name]=(folder/name).read_bytes()
     if prepare(root/'stamps',target,pair,images) != pair:
         raise ValueError('Pair metadata or image checksum changed')
-    a,b = [f['utc'] for f in pair['science']]
+    a,b = map(nominal_utc, pair['science'])
     key = (target,pair['camera'],a,b)
     previous = db.execute('''SELECT first,second,payload FROM pairs WHERE target=? AND camera=?
                              AND (first IN (?,?) OR second IN (?,?))''',key+(a,b)).fetchall()
@@ -206,6 +237,13 @@ def ingest(root, db, target, pair, folder):
             raise ValueError('An exposure is already used by another pair')
         if previous[0][2]==body:
             return False
+        for old,new in zip(json.loads(previous[0][2])['science'],pair['science']):
+            if 'timing' in old:
+                if 'timing' not in new:
+                    print('Keeping existing timing correction for', pair['id'])
+                    return False
+                if any(old['timing'][k]!=new['timing'][k] for k in ('start_utc','exposure_s')):
+                    raise ValueError('Different exposures share a nominal UTC key')
     db.execute('INSERT OR REPLACE INTO pairs VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)',key+(body,))
     db.execute("INSERT INTO changes(action,ref) VALUES ('pair',?)", (pair['id'],))
     return True

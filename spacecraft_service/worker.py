@@ -1,6 +1,7 @@
 """VaST pair capture and post-verdict UNMW ingestion, never a CGI."""
 from contextlib import closing
 from datetime import datetime, timezone
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -48,44 +49,55 @@ def quality(frames):
     return True
 
 
+class OutsideTable(LookupError):
+    """Only a coverage miss permits a retry using the private search table."""
+
+
+def _prediction(db, obj, jd):
+    """Use the same orbit and private recovery bounds at each physical epoch."""
+    if not db['start'] <= jd < db['table_end']:
+        raise OutsideTable('No orbit table for these epochs. Refresh the private release.')
+    late = max(0, jd-obj.get('expires', obj['end']))
+    if late > obj['recovery_days']:
+        return None
+    recovery = bool(late or obj.get('suspended'))
+    radius = obj['recovery_arcsec'] if recovery else obj['search_arcsec']
+    p = position(db, jd, db['sites']['TTU'], db['objects'].index(obj))
+    return dict(p, jd=jd, search_arcsec=radius, recovery=recovery)
+
+
 def forecast(db, field, science):
     """Cheap field check first. Private recovery can outlive public warnings."""
     from astropy.io import fits
     from astropy.time import Time
     from astropy.wcs import WCS, NoConvergence
     from astropy.wcs.utils import proj_plane_pixel_scales
+    import record_spektr_r as tracker
 
     images = []
     for frame in science:
         with fits.open(frame['path'],do_not_scale_image_data=True) as hdus:
             header = next(h.header for h in hdus if h.header.get('NAXIS')==2)
             seconds = float(header['EXPTIME'])
-            jd = Time(header['DATE-OBS'],scale='utc').jd + seconds/172800
+            nominal = Time(tracker.nominal_midpoint(header), scale='utc').jd
             wcs = WCS(header).celestial
             scale = min(proj_plane_pixel_scales(wcs))*3600
             if not (0 < seconds < 3600 and 4 < scale < 8):
                 raise ValueError('Invalid TTU exposure or scale')
-            images.append((jd,wcs,seconds,scale))
+            images.append((nominal,wcs,seconds,scale,tracker.eligible(header)))
     if images[0][0] >= images[1][0]:
         raise ValueError('Discovery times out of order')
-    if not all(db['start']<=jd<db['table_end'] for jd,*_ in images):
-        raise LookupError('No orbit table for these epochs. Refresh the private release.')
-    for i,obj in enumerate(db['objects']):
+    print(field, 'QHY600 forecast timing', *('applied' if image[-1] else 'skipped' for image in images))
+    for obj in db['objects']:
         predictions=[]
-        for jd,wcs,seconds,scale in images:
-            late = max(0,jd-obj.get('expires',obj['end']))
-            if late>obj['recovery_days']:
+        for nominal,wcs,seconds,scale,correct in images:
+            nx,ny = wcs.pixel_shape
+            offset = tracker.correction_seconds((ny+1)/2) if correct else 0.
+            p = _prediction(db, obj, nominal+offset/86400)
+            if p is None:
                 print(field,obj['name'],'outside private recovery interval')
                 break
-            # Trial bounds in arcseconds. No widening of the public client gate.
-            recovery = bool(late or obj.get('suspended'))
-            radius = obj['recovery_arcsec'] if recovery else obj['search_arcsec']
-            p = position(db,jd,db['sites']['TTU'],i)
-            if p['speed_as_min']*seconds/60 > 3*scale:
-                break
             sky = [[p['ra_deg'],p['dec_deg']]]
-            pad = radius/scale
-            nx,ny = wcs.pixel_shape
             # The inverse SIP iteration often diverges far outside the field.
             # Project onto the undistorted tangent plane first. A distant
             # spacecraft must never suppress another target in this field.
@@ -94,12 +106,21 @@ def forecast(db, field, science):
                 break
             try:
                 x,y = wcs.all_world2pix(sky,0)[0]
+                if correct and 1 <= y+1 <= ny:
+                    offset = tracker.correction_seconds(y+1)
+                    p = _prediction(db, obj, nominal+offset/86400)
+                    if p is None:
+                        break
+                    x,y = wcs.all_world2pix([[p['ra_deg'],p['dec_deg']]],0)[0]
             except NoConvergence:
                 print(field,obj['name'],'cannot invert SIP at predicted position')
                 break
+            if p['speed_as_min']*seconds/60 > tracker.MAX_TRAIL_PX*scale:
+                break
+            pad = p['search_arcsec']/scale
             if not (-pad<=x<nx+pad and -pad<=y<ny+pad):
                 break
-            predictions.append(dict(p,jd=jd,search_arcsec=radius,recovery=recovery))
+            predictions.append(dict(p,nominal_jd=nominal))
         if len(predictions)==2:
             yield obj,predictions
 
@@ -137,23 +158,28 @@ def capture(run, field, names):
 
 def measure_field(run, current, frames):
     os.environ['OPENBLAS_NUM_THREADS']='1'
-    field = frames['field']
+    sys.path.insert(0,str(Path.cwd()/'util'/'experimental'))
     for frame in frames['references']+frames['science']:
         if os.stat(frame['path']).st_mtime_ns != frame['mtime']:
             raise ValueError('Faint-pass image was modified before the verdict')
-    current, conn = open_release(current)
-    with closing(conn):
+    # Keep the selected table open to reforecast at each measured detector row.
+    with closing(open_release(current)[1]) as conn:
         db = metadata(conn)
         try:
-            matches = list(forecast(db,field,frames['science']))
-        except LookupError:
+            _measure_matches(run, frames, db)
+        except OutsideTable:
             # The search table can extrapolate a reviewed solution through
             # conjunction, but an older fit may never override a new release.
             with closing(open_release(run.parent/'recovery')[1]) as extra:
                 newer = metadata(extra)
                 if newer['release']!=db['release']:
                     raise ValueError('Refresh the private search table after promotion')
-                matches = list(forecast(newer,field,frames['science']))
+                _measure_matches(run, frames, newer)
+
+
+def _measure_matches(run, frames, db):
+    field = frames['field']
+    matches = list(forecast(db,field,frames['science']))
     if not matches:
         return
     if not quality(frames):
@@ -161,7 +187,6 @@ def measure_field(run, current, frames):
         return
     from spacecraft_service import preview_stamps
     vast = Path.cwd()
-    sys.path.insert(0,str(vast/'util'/'experimental'))
     import record_spektr_r as tracker
     from spacecraft_service import measure
     gaia = Path(os.environ.get('UNMW_SPACECRAFT_GAIA') or vast/'lib/catalogs/gaia_dr2')
@@ -170,7 +195,8 @@ def measure_field(run, current, frames):
         raise ValueError('Missing local Gaia or calibration directory')
     for target,predictions in matches:
         code = target['cospar']
-        result = measure.detect(frames,target,predictions,gaia,calibration,vast)
+        result = measure.detect(frames,target,predictions,gaia,calibration,vast,
+                                predict=partial(_prediction, db, target))
         if result is None:
             continue
         entry,images = preview_stamps.make_preview(dict(result,id=code))
@@ -178,7 +204,9 @@ def measure_field(run, current, frames):
         temp = run/(stored['id']+'.tmp')
         temp.write_text(ledger.text(dict(target=code,pair=stored)),encoding='ascii')
         temp.replace(temp.with_suffix('.json'))
-        print(field,code,'measured both exposures using',db['release'])
+        print(field,code,'measured both exposures using',db['release'], 'QHY600 timing',
+              *(f"+{f['timing']['offset_s']:.6f}s" if 'timing' in f else 'skipped'
+                for f in stored['science']))
 
 
 def finish(root, run, verdict):

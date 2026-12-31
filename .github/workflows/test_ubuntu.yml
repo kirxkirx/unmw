@@ -105,6 +105,13 @@ jobs:
         run: |
           export PATH="$RUNNER_TEMP/test-venv/bin:$RUNNER_TEMP/rar-tools/rar:$PATH"
           python tests/run_science_test.py "$RUNNER_TEMP/science-artifacts"
+      - name: Offline GNSS timing and trail fits against the same VaST revision
+        if: matrix.python-version == '3.12'
+        run: |
+          export PATH="$RUNNER_TEMP/test-venv/bin:$PATH" OPENBLAS_NUM_THREADS=1
+          python -m pip install scipy Pillow
+          export PYTHONPATH="$RUNNER_TEMP/science-artifacts/work/uploads/vast/util/experimental"
+          python -m unittest -v tests.gnss_clock_checks tests.gnss_trails_checks
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -232,7 +232,7 @@ class Dynamics:
 class Observations:
     """Decoded records with the geometry and weights that a fit reuses."""
 
-    def __init__(self, records, sites, epoch):
+    def __init__(self, records, sites, epoch, trail_errors=None):
         missing = {station for station, _ in records} - set(sites)
         if missing:
             raise ValueError(f'no coordinates for stations {sorted(missing)}')
@@ -248,6 +248,15 @@ class Observations:
         ground = np.array([sites[station] for station, _ in records])
         self.observer = np.einsum('nji,nj->ni', earth_matrix(self.utc), ground)
         self.sigma = np.array([SIGMA.get(s, OTHER_SIGMA) for s, _ in records])
+        self.position_cov = self.sigma[:, None, None]**2*np.eye(2)
+        if trail_errors:
+            for i, (station, line) in enumerate(records):
+                if station == SURVEY and line in trail_errors:
+                    extra = np.asarray(trail_errors[line])
+                    if (extra.shape != (2,2) or not np.all(np.isfinite(extra))
+                            or not np.allclose(extra, extra.T) or np.linalg.eigvalsh(extra).min() < -1.e-8):
+                        raise ValueError('Invalid trail covariance')
+                    self.position_cov[i] += extra
         self.clock = np.array([CLOCK.get(s, OTHER_CLOCK) for s, _ in records])
 
         # Group by local night, so that 0h UTC does not split a visit.
@@ -272,8 +281,7 @@ class Observations:
         velocity = body[:, 3:] - np.cross([0, 0, EARTH_SPIN], self.observer)
         motion = np.column_stack([(velocity*self.east).sum(1), (velocity*self.north).sum(1)])
         motion *= (ARCSEC*self.clock/norm(line))[:, None]
-        covariance = self.sigma[:, None, None]**2*np.eye(2)
-        covariance = covariance + motion[:, :, None]*motion[:, None, :]
+        covariance = self.position_cov + motion[:, :, None]*motion[:, None, :]
         return np.linalg.inv(np.linalg.cholesky(covariance))
 
     def sigmas(self, dynamics, state, start):
@@ -523,7 +531,7 @@ def track(obj, sites, utc, ephemeris, library, step):
     seed_epoch = obj['dynamics']['epoch_tt']
     epoch = Time(seed_epoch, format='isot', scale='tt')
     table = (utc.tt - epoch).sec
-    result = {k: v for k, v in obj.items() if k not in ('records', 'active', 'impulses_utc')}
+    result = {k: v for k, v in obj.items() if k not in ('records', 'active', 'impulses_utc', 'trail_errors')}
     result['dynamics'] = dict(
         obj['dynamics'], frame='Geocentric J2000', integrator='GSL rk8pd', kernel='JPL DE440s',
         solar_pressure_area_mass_m2_kg=float(seed[6]), pressure_parameter='fixed',
@@ -534,7 +542,7 @@ def track(obj, sites, utc, ephemeris, library, step):
     if records:
         if len(records) < 2:
             raise FitError('too few observations')
-        obs = Observations(records, sites, epoch)
+        obs = Observations(records, sites, epoch, obj.get('trail_errors'))
         times = obs.utc.isot
         if str(obj.get('fit_from_utc') or '') > min(times)[:10]:
             raise ValueError('a record precedes fit_from_utc')

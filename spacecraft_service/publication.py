@@ -70,6 +70,11 @@ def inputs(db):
             if len(membership)!=1:
                 raise ValueError('Fit boundary splits a discovery pair')
             pair['inFit'] = membership.pop()
+            for frame in pair['science']:
+                if pair['inFit'] and 'trail' in frame:
+                    covariance = frame['trail']['extra_cov_as2']
+                    if any(value for axis in covariance for value in axis):
+                        target.setdefault('trail_errors', {})[frame['mpc'][:80]] = covariance
             pairs.append(pair)
             survey.extend(rows)
         gallery[code] = pairs
@@ -109,6 +114,8 @@ def add_gallery(root, directory, out, gallery, version):
         latest = None
         for index, pair in enumerate(pairs):
             for frame in pair['science']+pair['references']:
+                frame.pop('timing', None)  # keep detector and nominal exposure data private
+                frame.pop('trail', None)
                 name = frame['src']
                 if not re.fullmatch('[a-f0-9]{64}[.](?:webp|png)',name):
                     raise ValueError('Invalid stored stamp')

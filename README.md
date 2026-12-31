@@ -6,6 +6,9 @@ These are the scripts used to analyze the [NMW survey](https://scan.sai.msu.ru/n
 
 This is very much work in progress. You may reach me at kirx[at]kirx.net
 
+The [nightly GNSS clock check](gnss_clock.md) measures camera timing from
+satellite trails in solved images. It runs independently of transient processing.
+
 ## Python version compatibility
 
 The code supports Python 3.9 through 3.13+. For **Python 3.13 and later**, the `cgi` and `cgitb` modules were removed from the standard library. You must install the `legacy-cgi` package:

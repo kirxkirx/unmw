@@ -99,6 +99,45 @@ def test_pair_transactions(state):
     assert (state/'current').resolve().name==v
 
 
+def test_corrected_pair_keeps_nominal_identity_and_publishes_physical_utc(state):
+    # Reprocess a historical pair at 20 and 21 s with a one-second offset.
+    legacy = pair(10)
+    corrected = pair(10)
+    corrected['science'] = [pair(10)['science'][1], pair(11)['science'][0]]
+    for i, frame in enumerate(corrected['science']):
+        frame['timing'] = dict(nominal_utc=legacy['science'][i]['utc'], exposure_s=20.,
+                               start_utc=f'2026-12-28T00:00:1{i}.0000000',
+                               detector_y=3429.794117647, offset_s=1.)
+        frame['trail'] = dict(endpoints_xy=[[x, frame['timing']['detector_y']] for x in (200,216)],
+                              duration_s=20., extra_cov_as2=[[2.,0.],[0.,0.]])
+    images = {str(k):WEBP for k in range(4)}
+    old = ledger.prepare(state, TARGET, legacy, images)
+    new = ledger.prepare(state, TARGET, corrected, images)
+    assert new['id'] == old['id']
+    with closing(ledger.database(state)) as db, db:
+        assert ledger.ingest(state, db, TARGET, old, state)
+        assert ledger.ingest(state, db, TARGET, new, state)
+        assert not ledger.ingest(state, db, TARGET, new, state)
+        assert not ledger.ingest(state, db, TARGET, old, state)
+        assert db.execute('SELECT first,second FROM pairs').fetchall() == [
+            tuple(f['utc'] for f in old['science'])]
+        other = pair(11)
+        other['science'][0] = legacy['science'][1]
+        with pytest.raises(ValueError, match='already used'):
+            ledger.ingest(state, db, TARGET, ledger.prepare(state, TARGET, other, images), state)
+        objects, _, _, _, _ = publication.inputs(db)
+        assert objects[0]['records'][0][1] == new['science'][0]['mpc'][:80]
+        assert objects[0]['trail_errors'][new['science'][0]['mpc'][:80]] == [[2.,0.],[0.,0.]]
+    version = build(state)
+    with closing(open_release(state/'releases'/version)[1]) as db:
+        body = db.execute('SELECT pair FROM gallery').fetchone()[0]
+        assert 'timing' not in body and 'nominal_utc' not in body and 'trail' not in body
+        assert json.loads(body)['science'][0]['utc'] == new['science'][0]['utc']
+    corrected['science'][0]['timing']['nominal_utc'] = corrected['science'][0]['utc']
+    with pytest.raises(ValueError, match='timing'):
+        ledger.prepare(state, TARGET, corrected, images)
+
+
 @pytest.mark.parametrize('verdict', ['failed', 'error', 'ok'])
 def test_only_ok_searches_original_faint_pass(state, tmp_path, monkeypatch, verdict):
     monkeypatch.chdir(tmp_path)
