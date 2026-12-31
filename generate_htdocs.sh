@@ -6,8 +6,8 @@
 #  - the survey name in the page title and heading is taken from
 #    SURVEY_NAME_TO_DISPLAY in local_config.sh (e.g. NMW-TexasTech),
 #    defaulting to NMW
-#  - the selected spacecraft link is added only when both the spacecraft
-#    API and its public web page are enabled
+#  - the selected spacecraft links in the header and main list are added
+#    only when both the spacecraft API and its public web page are enabled
 #  - the archival forced photometry link is removed from index.html when
 #    IMAGE_ARCHIVE_DIR is not set in local_config.sh (the feature is
 #    disabled on such hosts, see archive_forced_photometry.py)
@@ -152,9 +152,9 @@ fi
 # Atomic write: write to a temporary name, then rename, so a page that is
 # being served is never truncated mid-request.
 SURVEY_NAME="${SURVEY_NAME_TO_DISPLAY:-NMW}"
-SPACECRAFT_NAV=""
+SPACECRAFT_LINK=""
 if [ "$UNMW_SPACECRAFT_API" = "yes" ] && [ "$UNMW_SPACECRAFT_WEB" = "yes" ];then
- SPACECRAFT_NAV='<a href="/cgi-bin/unmw/spacecraft.py">Selected distant spacecraft</a>'
+ SPACECRAFT_LINK='<a href="/cgi-bin/unmw/spacecraft.py">Selected distant spacecraft</a>'
 fi
 PAGE_AWK='
 BEGIN { needle = "NMW transient search"
@@ -162,7 +162,10 @@ BEGIN { needle = "NMW transient search"
         brandopen = "<span class=\"brand-name\">" }
 /ARCHIVE_PHOTOMETRY_SECTION_BEGIN/{if(filterarchive)skip=1}
 /MANUAL_UPLOAD_SECTION_BEGIN/{if(filterupload)skip=1}
-{ sub(/<!-- SPACECRAFT_NAV -->/, spacecraftnav) }
+# The whole entry stays commented out if the template is copied directly.
+/SPACECRAFT_ENTRY_BEGIN/{skip=(spacecraftlink==""); next}
+/SPACECRAFT_ENTRY_END/{skip=0; next}
+{ sub(/<!-- SPACECRAFT_NAV -->|SPACECRAFT_LINK/, spacecraftlink) }
 { i = index($0, needle)
   if (i > 0) $0 = substr($0, 1, i-1) survey substr($0, i+3)
   i = index($0, brand)
@@ -187,7 +190,7 @@ for SOURCE_FILE in move_to_htdocs/* ;do
  case "$SOURCE_BASENAME" in
   *.html)
    if ! awk -v filterarchive="$FILTER_ARCHIVE_SECTION" -v filterupload="$FILTER_UPLOAD_SECTION" \
-     -v spacecraftnav="$SPACECRAFT_NAV" -v survey="$SURVEY_NAME" "$PAGE_AWK" "$SOURCE_FILE" > "$TARGET_DIR/$SOURCE_BASENAME.tmp.$$" ;then
+     -v spacecraftlink="$SPACECRAFT_LINK" -v survey="$SURVEY_NAME" "$PAGE_AWK" "$SOURCE_FILE" > "$TARGET_DIR/$SOURCE_BASENAME.tmp.$$" ;then
     echo "ERROR generating $SOURCE_BASENAME in $TARGET_DIR" >&2
     exit 1
    fi

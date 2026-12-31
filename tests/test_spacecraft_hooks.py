@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import pytest
+from bs4 import BeautifulSoup
 
 from tests.test_roof_closed_alert import (
     AutoprocessSandbox, _run_combine_reports, _summary_rows, ok_report, write_executable,
@@ -29,7 +30,12 @@ def test_spacecraft_navigation(tmp_path):
                        timeout=10, env={'PATH': os.environ['PATH']})
         index = (target / 'index.html').read_text()
         assert 'Monitored sources' in index and 'Reference images' in index
-        assert ('/cgi-bin/unmw/spacecraft.py' in index) == (api == web == 'yes')
+        page = BeautifulSoup(index, 'html.parser')
+        enabled = api == web == 'yes'
+        for section in ('header nav', 'main .entry h2'):
+            links = page.select(section + ' a[href="/cgi-bin/unmw/spacecraft.py"]')
+            assert [link.get_text(strip=True) for link in links] == (['Selected distant spacecraft'] if enabled else [])
+        assert ('spacecraft ephemerides' in page.main.get_text()) == enabled
 
 
 @pytest.fixture

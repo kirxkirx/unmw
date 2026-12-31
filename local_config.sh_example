@@ -13,7 +13,7 @@ export URL_OF_DATA_PROCESSING_ROOT="http://scan.sai.msu.ru/unmw/uploads"
 # unless SHOW_MANUAL_UPLOAD_LINK below is set to yes), and
 # git_unmw_automated_update.sh refreshes the pages after every successful
 # code update. When unset, the pages must be copied to htdocs manually
-# after every update (the optional spacecraft link needs generate_htdocs.sh):
+# after every update (the optional spacecraft links need generate_htdocs.sh):
 #   cp move_to_htdocs/* /var/www/example.com/htdocs/unmw/
 #export HTDOCS_DIR="/var/www/scan.sai.msu.ru/htdocs/unmw"
 
@@ -43,7 +43,7 @@ export URL_OF_DATA_PROCESSING_ROOT="http://scan.sai.msu.ru/unmw/uploads"
 
 # On the serving host, enable the API for predictions and orbit sources.
 # The public page, previews and MPC downloads require both switches. Run
-# generate_htdocs.sh after changing them to refresh the navigation link.
+# generate_htdocs.sh after changing them to refresh both landing page links.
 # Set RELEASE to the current symlink in the offline publisher's release tree.
 #export UNMW_SPACECRAFT_API=yes
 #export UNMW_SPACECRAFT_WEB=no

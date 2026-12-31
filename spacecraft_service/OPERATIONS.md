@@ -119,8 +119,10 @@ differ. A failed fit can leave an older `last-build` in place.
 * Routine runs can add `--if-needed` to reuse a build with the same ledger
   revision, UTC date and web option. This can reuse an unpublished build.
   **Omit it after code, template or JavaScript changes.** The build embeds
-  the HTML in `release.sqlite`. `generate_htdocs.sh` only refreshes the
-  navigation link. A page refresh also fits any new observations.
+  the HTML in `release.sqlite`. A page refresh also fits any new observations.
+  To update just the spacecraft links in the landing page header and main
+  list, run `./generate_htdocs.sh` with `HTDOCS_DIR` set in `local_config.sh`
+  or pass the target directory as its argument. No orbit fit is needed.
 
 ### 3. Review before making it public
 
