@@ -6,6 +6,12 @@ These are the scripts used to analyze the [NMW survey](https://scan.sai.msu.ru/n
 
 This is very much work in progress. You may reach me at kirx[at]kirx.net
 
+The [spacecraft maintenance guide](spacecraft_service/OPERATIONS.md) covers
+updating the orbits of Spektr-R and Spektr-RG, checking new TTU
+measurements, publishing the page and API, and recovering after a gap.
+See [spacecraft tracking](spacecraft_service/README.md) for installation,
+measurement criteria and the orbit model.
+
 The [nightly GNSS clock check](gnss_clock.md) measures camera timing from
 satellite trails in solved images. It runs independently of transient processing.
 

@@ -35,7 +35,8 @@ export URL_OF_DATA_PROCESSING_ROOT="http://scan.sai.msu.ru/unmw/uploads"
 
 # Selected distant spacecraft. All switches default off. Each host may
 # enable the VaST identification query independently of serving or measuring.
-#export VAST_SPACECRAFT_URL="https://tau.kirx.net/cgi-bin/unmw/spacecraft.py"
+# Replace the example URL with the spacecraft CGI on your serving host.
+#export VAST_SPACECRAFT_URL="https://example.org/cgi-bin/unmw/spacecraft.py"
 # Optional persistent client file for suspensions and Project Pluto backoff.
 # Use a writable parent directory on each reader, outside the document root.
 #export VAST_SPACECRAFT_STATE="/var/lib/unmw/spacecraft_service_state.json"

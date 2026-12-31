@@ -5,9 +5,13 @@ produces a warning only. It never vetoes a nova or submits observations.
 VaST can query it from multiple hosts. Only the designated measurement
 host needs the local survey archive, astronomy packages and private ledger.
 
+**For an existing installation**, follow the [maintenance guide](OPERATIONS.md)
+for shell setup, routine orbit updates, page refreshes, release checks,
+daily recovery and rollback. It uses the paths in your `local_config.sh`.
+
 ## Install on the measurement host
 
-Start in the UNMW checkout on tau. Leave the switches off until you have
+Start in the root of a new UNMW checkout. Leave the switches off until you have
 checked a release. Keep the state directory outside all CGI, public and
 archive directories. Use persistent local storage with SQLite locking,
 atomic rename and hard-link support. Run the worker, publisher and CGI
@@ -23,7 +27,8 @@ outbound requests or fits run on a web request.
 Use Python 3.10 or newer for the optional workers. Install a C compiler
 and the GSL development package. The administrator supplies the reviewed
 private seed archive separately. No camera image or orbit input is downloaded
-by the installation commands.
+by the installation commands. Adjust the example paths to your installation.
+Use the same state directory and worker Python in `local_config.sh`.
 
 ```sh
 umask 077
@@ -51,15 +56,16 @@ From the same checkout and shell define a convenience function.
 
 ```sh
 spacecraft_admin() { "$py" -m spacecraft_service.manage --state "$base" "$@"; }
-spacecraft_admin fit --date 2026-12-30 --kernel "$base/bootstrap/de440s.bsp" --library "$base/gravity.so" --web
+spacecraft_admin fit --kernel "$base/bootstrap/de440s.bsp" --library "$base/gravity.so" --web
 ```
 
 The date defaults to today in UTC. Omit `--web` for an API-only release
-without a page, images or MPC files. In production leave off the example
-date. Record the printed release identifier. Review the fit residuals by
-station and visit, the changes from earlier predictions, source links,
-and the measured pairs before promotion. For inspection point a separate
-local CGI configuration at `$base/releases/ID`. A new fit does not change
+without a page, images or MPC files. Reserve `--date YYYY-MM-DD` for an
+intentional historical build. Record the printed release identifier.
+Review the fit residuals by station and visit, changes from earlier
+predictions, source links and measured pairs before promotion.
+For inspection point a separate local CGI configuration at
+`$base/releases/ID`. A new fit does not change
 the public prediction until explicitly promoted.
 
 Use `spacecraft_admin review ID` for the private diagnostics. The fit
@@ -67,10 +73,11 @@ summaries give median and maximum radial residuals in arcseconds. The
 external-only fit evaluated on the survey points is a consistency check.
 Prior information and guided searches may still link the two sets.
 Visit offsets are observed minus computed, east and north, in arcseconds.
-Check the review flags even when the overall fit looks good. In particular,
-the seed dataset has a 47-day gap in the Spektr-RG observations and
-coherent residuals. It needs new independent observations. Do not
-interpret that alone as evidence of a maneuver.
+Check the review flags even when the overall fit looks good. As new
+observations enter the fit, check `diagnostics.longest_gap_days` for
+gaps in coverage.
+Coherent residuals after a gap require independent observations before
+attributing them to a maneuver.
 
 The GSL integration includes Earth harmonics through J4, rotating C22/S22,
 solar and lunar perturbations, Venus, Jupiter, Saturn and solar radiation
@@ -107,16 +114,19 @@ metadata only. To enable the interface, promote a release built with
 `--web`, set both options to yes and run `generate_htdocs.sh`.
 Use Apache access controls if the API itself is private.
 
-Test the endpoint with a representative epoch in range before enabling
-VAST_SPACECRAFT_URL on tau, then on other hosts. No API key is needed.
+Test the endpoint with a representative epoch in range before setting
+`VAST_SPACECRAFT_URL` on each VaST client. No API key is needed.
 Give each client a writable persistent VAST_SPACECRAFT_STATE path for
 suspensions and retry delays. The default is ../spacecraft_service_state.json
 relative to the VaST working directory. An absent or expired Spektr-RG
 position allows a Project Pluto fallback unless the orbit is suspended.
-JPL Horizons remains independent.
+JPL Horizons remains independent. Replace the example URL below with
+your public CGI URL. The sample epochs are from
+2026-12-28. For a recent release, use a JD inside its current coverage
+or follow the [live API checks](OPERATIONS.md#5-verify-the-public-api-web-page-and-vast).
 
 ```sh
-url=https://tau.kirx.net/cgi-bin/unmw/spacecraft.py
+url=https://example.org/cgi-bin/unmw/spacecraft.py
 curl -fsS "$url?site=TTU&jd=2461402.57656&jd=2461402.57716"
 curl -fsS "$url?site=TTU&jd=2461402.57656&format=text"
 curl -fsS "$url?sources=1"
@@ -134,7 +144,8 @@ finite interval. Public expiry is a trial upper limit, not an error bound.
 
 ## Routine operation
 
-Enable UNMW_SPACECRAFT_MEASURE on tau only. Export the worker interpreter,
+Set `UNMW_SPACECRAFT_MEASURE=yes` on the measurement host only.
+Export the worker interpreter,
 state, release, local Gaia DR2 directory and camera calibration paths as in
 the sample config. Use the matching VaST checkout with the local catalog
 utility, the reviewed camera masks and the spacecraft handoff. Both
@@ -241,15 +252,16 @@ The browser loads only the newest thumbnails
 until a pair is opened. Each earlier or later pair comes from an indexed
 read in the same release. Release changes require a page reload.
 
-Use scheduled commands from the UNMW checkout with the configured Python,
+Run scheduled commands from the UNMW checkout with the configured Python,
 absolute paths and private logs. The following examples assume the shell
 function above. They illustrate the cadence. No cron jobs are installed.
 
 ```sh
-# Daily. Download optical leads for review and advance the private search.
-spacecraft_admin poll
+# Daily. Advance the private search independently of network access.
 spacecraft_admin recover --kernel "$base/bootstrap/de440s.bsp" --library "$base/gravity.so"
-# Periodically during observing. Skip unchanged builds within a UTC day.
+# Optional. Download optical leads for review.
+spacecraft_admin poll
+# Build for review. Omit --if-needed after code or page changes.
 spacecraft_admin fit --if-needed --kernel "$base/bootstrap/de440s.bsp" --library "$base/gravity.so" --web
 ```
 
