@@ -117,10 +117,11 @@ Use Apache access controls if the API itself is private.
 Test the endpoint with a representative epoch in range before setting
 `VAST_SPACECRAFT_URL` on each VaST client. No API key is needed.
 Give each client a writable persistent VAST_SPACECRAFT_STATE path for
-suspensions and retry delays. The default is ../spacecraft_service_state.json
-relative to the VaST working directory. An absent or expired Spektr-RG
-position allows a Project Pluto fallback unless the orbit is suspended.
-JPL Horizons remains independent. Replace the example URL below with
+suspensions. The default is ../spacecraft_service_state.json relative to
+the VaST working directory. When configured, VaST takes both Spektr
+positions exclusively from this service. It logs missing predictions.
+With the URL unset, standalone VaST still queries Project Pluto for
+Spektr-RG. JPL Horizons remains independent. Replace the example URL below with
 your public CGI URL. The sample epochs are from
 2026-12-28. For a recent release, use a JD inside its current coverage
 or follow the [live API checks](OPERATIONS.md#5-verify-the-public-api-web-page-and-vast).
@@ -139,8 +140,22 @@ within one metre. V36 denotes another observatory. Roving code 247 requires
 coordinates in a separate MPC v line. Each TTU observation is a V/v pair.
 JD is UTC mid-exposure. The response is astrometric J2000 and the two
 motion components are arcseconds per minute, positive east and north.
-Unknown forecast uncertainty is explicitly null. Each table covers a
-finite interval. Public expiry is a trial upper limit, not an error bound.
+Each release covers three days before the build date through the full
+UTC day 120 days ahead. We propagate the fitted orbits at build time.
+The CGI interpolates within the resulting table. For Spektr-RG, the
+Project Pluto optical H state supplies the initial estimate and a Gaussian
+prior. The predicted positions come from our least-squares solution,
+including any fitted velocity changes. Check `sources["2019-040A"].dynamics.orbit_fit`
+and the fitted counts in `collections` for the release you are using.
+
+In JSON, `start` is inclusive and `end` exclusive, both JD UTC. A
+`forecast` follows the last fitted observation. From `nominal_end`
+(JD UTC) onward, `recovery: true` marks a long-range forecast. The
+default limits are 14 days after the latest measurement for Spektr-R
+and four days for Spektr-RG. A maneuver or a long gap can put a spacecraft
+degrees from its predicted position. Check the apparent motion as well.
+`uncertainty_arcsec` stays null because we have no calibrated error bound.
+Plain text contains coordinates and names only.
 
 ## Routine operation
 
@@ -327,10 +342,11 @@ with `--suspended no`, a new fit and manual promotion.
 ## Private recovery
 
 Fresh installations search for Spektr-RG for 60 days beyond its four-day
-public expiry. For an existing ledger set
+nominal forecast. To set the same limit on an existing ledger, run
 `spacecraft_admin policy 2019-040A --recovery-days 60` and rebuild.
-The private search uses a 300 arcsec radius after expiry or suspension
-and 45 arcsec otherwise. Neither setting extends public warnings.
+The private search uses a 300 arcsec radius after the nominal forecast
+or during suspension and 45 arcsec otherwise. These settings are independent
+of the public date range.
 
 For seasonal Spektr-R recovery the private rolling table uses the last
 approved trajectory beyond the public warning interval. Its wider search

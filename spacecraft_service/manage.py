@@ -43,12 +43,14 @@ def fit(root, args):
         db.execute('BEGIN')
         objects, sites, files, gallery, revision = publication.inputs(db)
     anchor = datetime.fromisoformat(args.date).replace(tzinfo=timezone.utc).timestamp()/86400+2440587.5
-    start, end = anchor-3, anchor+7
+    # Cover the entire UTC date 120 days ahead. The upper bound is exclusive.
+    start, end = anchor-3, anchor+120+1
     if args.if_needed and (root/'last-build').is_file():
         version = (root/'last-build').read_text().strip()
         with closing(open_release(root/'releases'/version)[1]) as check:
             last = metadata(check)
-            if (last['revision']==revision and last['start']==start and args.web==last['web']):
+            if (last['revision']==revision and last['start']==start and
+                    last.get('table_end')==end and args.web==last['web']):
                 print('Already built',version)
                 return
     expected = objects[0]['provenance']['reference_data']['kernel_sha256']
@@ -57,9 +59,9 @@ def fit(root, args):
     for obj in objects:
         latest = datetime.fromisoformat(obj['latest'].replace('Z','+00:00'))
         cutoff = latest.timestamp()/86400+2440587.5 + obj['validity_days']
-        # An expired object has an empty public interval. Keep the real
-        # cutoff separately so private recovery cannot move it on each build.
-        obj.update(start=start,end=max(start,min(cutoff,end)),expires=cutoff)
+        # The observation-based cutoff still governs private recovery and
+        # flags long forecasts. Rebuilding the table never resets that clock.
+        obj.update(start=start, end=end, expires=cutoff)
     bundle = orbit.build(objects,sites,start,end,args.kernel.resolve(),args.library.resolve())
     bundle['table_end'] = end
     for obj in bundle['objects']:
@@ -190,7 +192,7 @@ def main(argv=None):
     control.add_argument('--from-utc',type=date.fromisoformat)
     control.add_argument('--suspended',choices=('yes','no'))
     control.add_argument('--recovery-days', type=int,
-                         help='Private search days after public expiry, from 0 to 365')
+                         help='Private search days after the nominal forecast, from 0 to 365')
     burns = control.add_mutually_exclusive_group()
     burns.add_argument('--impulse-utc', type=impulse_utc, action='append', metavar='UTC',
                        help='Replace the list of assumed impulse times. Repeat once per gap.')

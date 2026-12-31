@@ -61,7 +61,8 @@ th{text-align:left;font-size:14px;background:#f2f3f5;color:#40474e;padding:9px 1
 td{padding:14px;border-bottom:1px solid var(--line);white-space:nowrap}
 th.num,td.num{text-align:right}
 #positionsbody td{font-size:18px}
-#positionsbody td.valid{font-size:16px}
+#positionsbody td.latest{font-size:16px}
+.latest small{display:block;color:var(--red);font: bold 13px/1.5 "Helvetica Neue",Arial,sans-serif}
 #positionsbody td.out{font:15px/1.4 "Helvetica Neue",Arial,sans-serif;color:var(--muted);white-space:normal}
 td.sc{font-family:inherit}
 td.sc small{display:block;font-family:var(--mono);font-size:12px}
@@ -183,9 +184,9 @@ kbd{font-family:var(--mono);font-size:12px;border:1px solid #c4c8cc;padding:0 4p
  #positionsbody td.motion::after{content:" arcsec/min"}
  #positionsbody td.ra{grid-area:2/1/3/2}
  #positionsbody td.dec{grid-area:2/2/3/3}
- #positionsbody td.valid{grid-area:3/1/4/3;text-align:left;font:14px/1.4 "Helvetica Neue",Arial,sans-serif;color:var(--muted)}
- #positionsbody td.valid::before{content:"J2000, valid until "}
- #positionsbody td.valid::after{content:" UTC"}
+ #positionsbody td.latest{grid-area:3/1/4/3;text-align:left;font:14px/1.4 "Helvetica Neue",Arial,sans-serif;color:var(--muted)}
+ #positionsbody td.latest time::before{content:"J2000, last observation "}
+ #positionsbody td.latest time::after{content:" UTC"}
  #positionsbody td.out{grid-area:2/1/3/3}
  #objects{gap:24px}
  .thumb{width:104px}
@@ -216,7 +217,8 @@ kbd{font-family:var(--mono);font-size:12px;border:1px solid #c4c8cc;padding:0 4p
 <p id="error" role="alert"></p>
 <div id="results" hidden>
 <div class="row"><strong id="epoch" class="mono" aria-live="polite"></strong><span class="small muted" id="jd"></span></div>
-<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader">Spacecraft</th><th role="columnheader">RA (J2000)</th><th role="columnheader">Dec (J2000)</th><th role="columnheader" class="num">Motion (arcsec/min)</th><th role="columnheader" class="num">Valid until (UTC)</th></tr></thead><tbody id="positionsbody" role="rowgroup"></tbody></table>
+<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader">Spacecraft</th><th role="columnheader">RA (J2000)</th><th role="columnheader">Dec (J2000)</th><th role="columnheader" class="num">Motion (arcsec/min)</th><th role="columnheader" class="num">Last observation (UTC)</th></tr></thead><tbody id="positionsbody" role="rowgroup"></tbody></table>
+<p class="small" id="caution" hidden>Long-range forecasts can be off by degrees, especially after a maneuver.</p>
 <p class="small" id="explain">Astrometric positions for the given site. Check the motion as well as the position. Select a name to see the measurements, image previews and orbit sources.</p>
 </div>
 <details id="howto"><summary>How positions are calculated</summary><div id="method"></div></details>

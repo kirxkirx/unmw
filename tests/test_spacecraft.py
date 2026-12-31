@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 import pytest
 
 from spacecraft_service import ledger, manage, publication, worker
-from spacecraft_service.ephemeris import metadata, open_release, position
+from spacecraft_service.ephemeris import metadata, open_release, position, query
 
 HERE = Path(__file__).resolve().parents[1]
 TARGET = '2011-037A'
@@ -236,6 +236,27 @@ def public(state,count):
     version=build(state)
     publication.promote(state,version)
     return version
+
+
+def test_forecast_outlives_private_search(state):
+    public(state,1)
+    with closing(open_release(state/'current')[1]) as conn:
+        db = metadata(conn)
+        obj = db['objects'][0]
+        cutoff = START + .25
+        obj.update(expires=cutoff, recovery_days=.25)
+        dates = [START, cutoff, START+.75]
+        result = query(db, dict(site=['TTU'], jd=list(map(str,dates))))
+        rows = [e['targets'][0] for e in result['epochs']]
+        assert [r['recovery'] for r in rows] == [False, True, True]
+        assert all(r['status']=='warning_only' and r['nominal_end']==cutoff for r in rows)
+        assert worker._prediction(db,obj,START)['search_arcsec']==45
+        assert worker._prediction(db,obj,cutoff)['search_arcsec']==300
+        assert worker._prediction(db,obj,START+.75) is None
+        assert 'Spektr-R' in query(db, dict(site=['TTU'], jd=[str(START+.75)], format=['text']))
+        obj['suspended'] = True
+        row = query(db, dict(site=['TTU'], jd=[str(cutoff)]))['epochs'][0]['targets'][0]
+        assert row['status']=='suspended' and 'ra' not in row
 
 
 def test_constant_page_size(state):

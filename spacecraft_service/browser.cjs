@@ -92,7 +92,7 @@ const target=(name,cospar,count)=>({name,cospar,start:2461390.5,end:2461410.5,la
   collections:[{key:"survey",role:"survey",label:"NMW-TexasTech",file:cospar+".mpc",positions:2,fitted:2,source:"NMW-TexasTech"}]});
 const data={release:RELEASE,sites:["TTU","500"],method:{heading:"How positions are calculated",paragraphs:["Text."]},
   objects:[target("Alpha","2001-001A",5),target("Beta","2002-002B",0),target("Gamma","2003-003C",1)]};
-const states=[{status:"warning_only",ra:"05:00:00.000",dec:"+45:00:00.00",speed_as_min:1.234},{status:"outside_validity"},{status:"suspended"}];
+const states=[{status:"warning_only",recovery:true,ra:"05:00:00.000",dec:"+45:00:00.00",speed_as_min:1.234},{status:"outside_validity"},{status:"suspended"}];
 const json=body=>({contentType:"application/json",body:JSON.stringify(body)});
 function standard(q,html) {
   const index=Number(q.get("index"));
@@ -143,9 +143,14 @@ async function repeatable(t,html) {
   // Every status, a Julian date and the current time.
   const rows=await page.locator("#positionsbody tr").allTextContents();
   assert.match(rows[0],/Alpha.*05:00:00\.000.*1\.23/);
+  assert.match(rows[0],/2026-12-28 01:50.*Long-range forecast/);
+  assert.ok(await page.isVisible("#caution"));
+  assert.equal(await t.text("about"),"Available UTC dates (inclusive): 2026-12-16 to 2027-01-04.");
   assert.match(rows[1],/Outside coverage\. Available 2026-12-16 to 2027-01-04 UTC/);
   assert.match(rows[2],/suspended/);
+  states[0].recovery=false;
   await predict("TTU","2461402.57656");
+  assert.ok(await page.isHidden("#caution"));
   assert.match(await t.text("epoch"),/2026-12-28 01:50:14\.784 UTC/);
   await page.click("#now");
   await t.answered();

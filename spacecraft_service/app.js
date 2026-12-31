@@ -99,6 +99,7 @@ function unavailable(o) {
 // Fill the table. Returns the plain text lines of the targets with a position.
 function showRows(targets) {
   let text="";
+  el("caution").hidden=!targets.some(o=>o.recovery);
   el("positionsbody").replaceChildren(...targets.map(o=>{
     const tr=make("tr","");
     tr.setAttribute("role","row");
@@ -116,7 +117,8 @@ function showRows(targets) {
     }
     cell("ra",o.ra);cell("dec",o.dec);
     cell("motion num",o.speed_as_min.toFixed(2));
-    cell("valid num",iso(o.end).slice(0,16).replace("T"," "));
+    const latest=cell("latest num",make("time","",stamp(o.latest).slice(0,16)));
+    if(o.recovery)latest.append(make("small","","Long-range forecast"));
     text+=o.ra+" "+o.dec+" "+o.name+"\n";
     return tr;
   }));
@@ -152,7 +154,7 @@ async function predict() {
     el("txtdownload").hidden=!text;
     file("jsondownload","ephemeris.json",JSON.stringify(result,null,2)+"\n");
     el("command").textContent="curl -fsS '"+new URL(path,location.href)+"'";
-    el("api-note").textContent="The response is JSON with motion, validity and sources. Add &format=text for plain text. Use ?sources=1 for the source list alone.";
+    el("api-note").textContent="The JSON response includes motion, coverage and orbit sources. The recovery flag marks long-range forecasts. Add &format=text for coordinates and names only. Use ?sources=1 for the source list alone.";
     el("api-results").hidden=false;
   } catch(e) {
     if(signal.aborted)return;
@@ -503,8 +505,10 @@ function card(obj) {
 }
 function renderPage() {
   el("release").textContent="Release "+db.release;
-  el("about").textContent="Available UTC dates (inclusive): "+db.objects.map(o=>
-    o.name+" "+(o.suspended?"suspended":coverage(o)||"none")).join(" / ")+".";
+  const dates=db.objects.map(o=>o.suspended?"suspended":coverage(o)||"none");
+  const common=db.objects.length&&coverage(db.objects[0]);
+  el("about").textContent="Available UTC dates (inclusive): "+(common&&dates.every(d=>d===common)
+    ? common : dates.map((d,i)=>db.objects[i].name+" "+d).join(" / "))+".";
   el("objects").replaceChildren(...db.objects.map(o=>card(o)));
   el("howto").querySelector("summary").textContent=db.method.heading;
   el("method").replaceChildren(...db.method.paragraphs.map(t=>make("p","",t)));

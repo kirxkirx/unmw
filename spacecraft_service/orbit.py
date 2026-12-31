@@ -607,6 +607,7 @@ def track(obj, sites, utc, ephemeris, library, step):
             public_only_on_ttu_as=control,
             diagnostics=diagnose(obs, size, fit, groups, daily, policy, obj['end']))
         result['dynamics'].update(
+            orbit_fit='NMW-TexasTech',
             epoch_tt=pivot.isot if jumps else (epoch + TimeDelta(at, format='sec')).isot[:19],
             solar_pressure_area_mass_m2_kg=float(state[6]),
             pressure_parameter='fitted' if free == 7 else 'fixed')
@@ -709,12 +710,15 @@ def build(objects, sites, start, end, kernel, library, step=180):
     FitError means that an orbit was rejected and there is no release.
     """
     start, end = float(start), float(end)
-    if not (np.isfinite([start, end]).all() and 0 < end-start <= 32 and 1 <= step <= 180):
+    if not (np.isfinite([start, end]).all() and 0 < end-start <= 128 and 1 <= step <= 180):
         raise ValueError('invalid span or step of the table')
     if len({obj['cospar'] for obj in objects}) != len(objects):
         raise ValueError('duplicate COSPAR ID')
     sites = check_sites(sites)
     count = int(np.ceil((end - start)*DAY/step - 1e-6))
+    # Keep the old allocation limit (32 days at 1 s) for fine sampling.
+    if count > 32*DAY:
+        raise ValueError('too many samples for one table')
     utc = Time(start + np.arange(-PAD, count + PAD + 1)*step/DAY, format='jd', scale='utc')
     rows = [earth_matrix(utc).transpose(0, 2, 1).reshape(-1, 9).round(11)]
     results = []

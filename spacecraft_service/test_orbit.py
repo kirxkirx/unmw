@@ -10,7 +10,7 @@ from unittest.mock import patch
 import numpy as np
 
 from . import bootstrap, ledger, manage, orbit, publication
-from .ephemeris import position, query
+from .ephemeris import line_of_sight, metadata, open_release, position, query
 
 
 class OrbitTest(unittest.TestCase):
@@ -62,20 +62,51 @@ class OrbitTest(unittest.TestCase):
             bootstrap.bootstrap(root, base/'bootstrap/data')
             with closing(ledger.database(root)) as db:
                 objects, sites, _, gallery, _ = publication.inputs(db)
-        self.assertEqual([len(gallery[obj['cospar']]) for obj in objects], [13, 11])
+            self.assertEqual([len(gallery[obj['cospar']]) for obj in objects], [13, 11])
+            manage.main(['--state', tmp, 'fit', '--date', '2026-12-31',
+                         '--kernel', str(base/'bootstrap/de440s.bsp'), '--library', str(base/'gravity.so')])
+            version = (root/'last-build').read_text().strip()
+            with closing(open_release(root/'releases'/version)[1]) as conn:
+                self.check_release(metadata(conn), sites, objects[1]['state'], base)
+
+    def check_release(self, db, sites, initial_rg, base):
+        objects = db['objects']
         self.assertEqual([o['inputs'] for o in objects],
                          [dict(public=220, TTU=14), dict(public=31, TTU=22)])
-        start = 2461401.5
-        for obj in objects:
-            obj.update(start=start, end=start+10)
-        db = orbit.build(objects, sites, start, start+10, base/'bootstrap/de440s.bsp', base/'gravity.so')
-        db['release'] = 'regression'
-        objects = db['objects']
+        self.assertNotEqual(objects[1]['state'], initial_rg)
+        # The public table includes all of April 30 UTC. The cutoff for
+        # ordinary measurements still comes from the observations.
+        start, end = 2461402.5, 2461526.5
+        self.assertEqual((db['start'], db['table_end']), (start, end))
+        params = dict(site=['TTU'], jd=[str(start), str(end-0.00001), str(end)])
+        response = query(db, params)
+        self.assertEqual(response['sources']['2019-040A']['dynamics']['orbit_fit'], 'NMW-TexasTech')
+        first, last, outside = [e['targets'] for e in response['epochs']]
+        for a, b, c in zip(first, last, outside):
+            self.assertFalse(a['recovery'])
+            self.assertEqual(b['mode'], 'combined')
+            self.assertTrue(b['recovery'])
+            self.assertEqual(b['status'], 'warning_only')
+            self.assertLess(b['nominal_end'], b['end'])
+            self.assertEqual(c['status'], 'outside_validity')
+            self.assertNotIn('ra', c)
+        # Compare the last day's off-grid direction with direct integration
+        # of the fitted Spektr-RG state, independently of the stored samples.
+        rg = objects[1]
+        utc = orbit.Time([end-.12345], format='jd', scale='utc')
+        epoch = orbit.Time(rg['dynamics']['epoch_tt'], format='isot', scale='tt')
+        times = (utc.tt-epoch).sec
+        observer = orbit.earth_matrix(utc).transpose(0,2,1) @ sites['TTU']
+        with closing(orbit.SPK.open(str(base/'bootstrap/de440s.bsp'))) as kernel:
+            model = orbit.Dynamics(kernel, base/'gravity.so', epoch, times)
+            ray = model.look(np.array(rg['state']), 0., times, observer)[0][0]
+        table = line_of_sight(db, utc.jd[0], sites['TTU'], 1)
+        angle = np.arctan2(orbit.norm(np.cross(ray,table)), np.dot(ray,table))
+        self.assertLess(angle * orbit.ARCSEC, .001)
         # Includes the TTU station, light time and interpolation between samples.
         jd = 2461402.57656
         for i, (ra, dec) in enumerate([(134.27990427, 2.77265467), (87.57057306, 30.75895308)]):
             obj = objects[i]
-            obj.update(start=start, end=start+10)
             self.assertLess(obj['ttu_fit_as'][0], 2.5)
             self.assertLess(obj['public_fit_as'][0], 1.)
             self.assertEqual(bool(obj['diagnostics']['coherent_offsets']), i == 1)

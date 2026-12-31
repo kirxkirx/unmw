@@ -117,7 +117,7 @@ differ. A failed fit can leave an older `last-build` in place.
 * Use today's default UTC date. `--date` selects the table window. It
   does **not** exclude observations newer than that date for a backtest.
 * Routine runs can add `--if-needed` to reuse a build with the same ledger
-  revision, UTC date and web option. This can reuse an unpublished build.
+  revision, UTC window and web option. This can reuse an unpublished build.
   **Omit it after code, template or JavaScript changes.** The build embeds
   the HTML in `release.sqlite`. A page refresh also fits any new observations.
   To update just the spacecraft links in the landing page header and main
@@ -148,7 +148,9 @@ for each spacecraft.
 3. Read **every** entry of `diagnostics.review`. Check the gap length,
    outliers, changes in solar pressure and any assumed impulses. Inspect
    `uncertainty.daily` and the impulse timing trials. These are uncalibrated
-   geocentric diagnostics. A flag is advisory. The promotion command
+   geocentric diagnostics. Expect a forecast length warning for a 120-day
+   table. Check how quickly the search radius grows, particularly for
+   Spektr-RG. A flag is advisory. The promotion command
    checks integrity and ledger revision but does not reject a flagged fit.
 4. For a surprising pair, check the two discoveries, both references,
    detector masks, station and time before accepting a change in orbit.
@@ -201,7 +203,8 @@ data = json.load(sys.stdin)
 print(data["release"], data["site"])
 for row in data["epochs"][0]["targets"]:
     end = datetime.fromtimestamp((row["end"]-2440587.5)*86400, timezone.utc)
-    print(row["name"], row["status"], "latest", row["latest"], "end", end.isoformat(timespec="seconds"))'
+    print(row["name"], row["status"], "latest", row["latest"], "end", end.isoformat(timespec="seconds"),
+          "long-range", row.get("recovery"), "fit", data["sources"][row["cospar"]]["dynamics"].get("orbit_fit"))'
 ```
 
 `warning_only` supplies a position. `outside_validity` and `suspended`
@@ -228,10 +231,11 @@ VAST_SPACECRAFT_URL="$url" VAST_SPACECRAFT_STATE="${VAST_SPACECRAFT_STATE:-$base
 python3 -I "${VAST_REFERENCE_COPY:?}/util/spacecraft_service.py" query TTU "$jd"
 ```
 
-The client prints available positions. Exit 10 means the first epoch
-lacks a usable Spektr-RG prediction and the shell wrapper can try Project
-Pluto. A suspension suppresses that fallback. Check the warnings even
-when the command succeeds. Use `TTU` for the survey. V36 is a different
+The client prints available positions. With `VAST_SPACECRAFT_URL` set,
+the service is the only source for both Spektr positions. Update VaST on
+every client to prevent older versions from filling gaps with Project
+Pluto positions. Check the warnings even when the command succeeds.
+Use `TTU` for the survey. V36 is a different
 observatory and the CGI rejects the roving code 247.
 
 ## Monitoring and recovery
@@ -311,7 +315,7 @@ for name in ("current", "recovery"):
         print(name, table["release"], utc(table["start"]), "to", utc(table["table_end"]))
         if name == "current":
             for obj in table["objects"]:
-                print(obj["name"], "expires", utc(obj["expires"]),
+                print(obj["name"], "long-range from", utc(obj["expires"]),
                       "private search through", utc(obj["expires"] + obj["recovery_days"]))
 PY
 ```
@@ -322,18 +326,21 @@ table, which must belong to the same release.
 
 | Time limit | Meaning |
 |---|---|
-| Public build | UTC midnight on the build date minus 3 days through midnight plus 7 days, excluding the end |
-| Public position | Further limited by the latest fitted observation plus 14 days for Spektr-R or 4 days for Spektr-RG. Suspension also stops positions. |
+| Public build | From 3 days before the build date through 120 days after it, including both UTC dates |
+| Public position | Available throughout the table unless suspended. The JSON flag `recovery` turns true at `nominal_end`, by default 14 days after the latest fitted observation for Spektr-R or 4 days for Spektr-RG. |
 | Private table | UTC midnight on the recovery date minus 2 days through midnight plus 5 days, excluding the end |
-| Private search | By default, up to 365 days for Spektr-R and 60 days for Spektr-RG after their individual observation-based expiry |
+| Private search | By default, up to 365 days for Spektr-R and 60 days for Spektr-RG after their respective nominal forecasts |
 
-Rebuild and promote before the public **table** ends if the observations
-still support forecasts. Once an object's **observations** are too old,
-only new usable astrometry can advance that cutoff. Neither a new build
-with unchanged data nor daily recovery makes expired public positions fresh.
-A web release can still show the MPC files and previews of an expired target.
+Rebuild, review and promote when new astrometry arrives. To extend the
+public table, repeat that procedure before the last available date.
+Rebuilding with unchanged data moves the table window but leaves the
+nominal cutoff and private search deadline unchanged. Daily recovery
+never extends the published dates. For example, a 2026-12-31 build
+covers 2026-12-28 through 2027-04-30 inclusive. These dates describe
+coverage only. Long-range positions can drift outside the identification
+radius, especially after a maneuver.
 
-For the seasonal Spektr-R gap, keep recovery running. After expiry or
+For the seasonal Spektr-R gap, keep recovery running. After the nominal forecast or
 suspension the worker widens the search from 45 to 300 arcsec and requires
 S/N of at least 5 on each exposure. The same motion, reference, catalog
 and detector checks still apply. A recovered pair must enter a new reviewed

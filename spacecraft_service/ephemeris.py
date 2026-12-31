@@ -143,13 +143,16 @@ def query(db, params):
         rows = []
         for i, obj in enumerate(db['objects']):
             row = {k:obj[k] for k in ('name','cospar','norad','latest','mode','start','end')}
-            row.update(uncertainty_arcsec=None, forecast=utc.isoformat()[:19] > obj['latest'][:19],
+            nominal_end = obj.get('expires', obj['end'])
+            row.update(nominal_end=nominal_end, uncertainty_arcsec=None,
+                       forecast=utc.isoformat()[:19] > obj['latest'][:19],
                        epoch_tt=obj['dynamics']['epoch_tt'])
             if obj.get('suspended'):
                 row['status'] = 'suspended'
             elif obj['start'] <= jd < obj['end']:
                 try:
-                    row.update(status='warning_only', **position(db, jd, db['sites'][code], i))
+                    row.update(status='warning_only', recovery=jd >= nominal_end,
+                               **position(db, jd, db['sites'][code], i))
                     if not all(math.isfinite(row[k]) for k in ('ra_deg','dec_deg','distance_km','speed_as_min')):
                         raise ValueError('nonfinite position')
                 except (ArithmeticError, ValueError) as exc:

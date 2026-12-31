@@ -115,7 +115,7 @@ def describe_fit(target, collections):
         sources.append(f'{pairs} from NMW-TexasTech')
     if other:
         sources.append(f'{amount(other, "position")} from other observatories')
-    parts = [f'The fit uses {" and ".join(sources)}.'] if sources else []
+    parts = [f'We fit the orbit to {" and ".join(sources)}.'] if sources else []
     if used and len(target.get('survey_nights',[]))==1:
         parts.append('The survey pairs cover one night ('+target['survey_nights'][0]+').')
     if not used:
@@ -157,8 +157,9 @@ def describe_method(db):
             'the J2000 frame. To compute the sky motion we compare directions one second before and after the '
             'midpoint. Times entered as calendar dates or Julian dates are UTC. The calculation uses Terrestrial '
             'Time (TT) for orbital motion.',
-            'Use the predicted positions to check possible identifications. The coverage limits restrict '
-            'extrapolation. A suspended spacecraft has no predictions until a new orbit solution is validated. '
+            'We propagate our fitted orbit beyond the last observation. The available dates show how far '
+            'we have calculated positions. Accuracy can deteriorate much sooner. A suspended spacecraft '
+            'has no predictions until a new orbit solution is validated. '
             'Neither a positional coincidence nor a small residual in the fit guarantees an identification.',
         ],
     }

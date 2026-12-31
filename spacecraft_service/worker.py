@@ -57,17 +57,17 @@ def _prediction(db, obj, jd):
     """Use the same orbit and private recovery bounds at each physical epoch."""
     if not db['start'] <= jd < db['table_end']:
         raise OutsideTable('No orbit table for these epochs. Refresh the private release.')
-    late = max(0, jd-obj.get('expires', obj['end']))
-    if late > obj['recovery_days']:
+    nominal_end = obj.get('expires', obj['end'])
+    if jd > nominal_end + obj['recovery_days']:
         return None
-    recovery = bool(late or obj.get('suspended'))
+    recovery = bool(jd >= nominal_end or obj.get('suspended'))
     radius = obj['recovery_arcsec'] if recovery else obj['search_arcsec']
     p = position(db, jd, db['sites']['TTU'], db['objects'].index(obj))
     return dict(p, jd=jd, search_arcsec=radius, recovery=recovery)
 
 
 def forecast(db, field, science):
-    """Cheap field check first. Private recovery can outlive public warnings."""
+    """Cheap field check first. Private recovery has its own time limits."""
     from astropy.io import fits
     from astropy.time import Time
     from astropy.wcs import WCS, NoConvergence
