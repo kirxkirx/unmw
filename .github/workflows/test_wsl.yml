@@ -23,7 +23,7 @@ jobs:
         shell: cmd
         run: git config --global core.autocrlf input
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Setup WSL2 with Ubuntu
         uses: Vampire/setup-wsl@v6
@@ -103,7 +103,7 @@ jobs:
           python3 /tmp/unmw-ci/source/tests/collect_artifacts.py /tmp/unmw-ci "$OUTDIR/test_artifacts"
 
       - name: Upload test artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         if: always()
         with:
           name: test-artifacts-wsl
